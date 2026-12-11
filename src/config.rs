@@ -211,6 +211,25 @@ pub struct TelemetryConfig {
     #[builder(default = default_span_filter())]
     pub span_filter: Targets,
 
+    /// A filter applied before `RUST_LOG` and `span_filter`: what it rejects
+    /// reaches neither logs nor exported spans, whatever the environment
+    /// says. Use it for targets that must stay silent, such as a client
+    /// library that logs URLs holding credentials.
+    ///
+    /// `Targets::new()` enables nothing, so start from a default level:
+    ///
+    /// ```
+    /// use telemetry_batteries::reexports::tracing_subscriber::filter::{
+    ///     LevelFilter, Targets,
+    /// };
+    /// use tracing::Level;
+    ///
+    /// let filter = Targets::new()
+    ///     .with_default(Level::TRACE)
+    ///     .with_target("some_http_client", LevelFilter::OFF);
+    /// ```
+    pub filter: Option<Targets>,
+
     /// Metrics configuration.
     #[builder(default)]
     pub metrics: MetricsConfig,
@@ -228,6 +247,7 @@ impl Default for TelemetryConfig {
             datadog_endpoint: None,
             tracing_enabled: true,
             span_filter: default_span_filter(),
+            filter: None,
             metrics: MetricsConfig::default(),
         }
     }
@@ -390,6 +410,7 @@ impl TelemetryConfig {
             datadog_endpoint,
             tracing_enabled,
             span_filter: default_span_filter(),
+            filter: None,
             metrics,
         })
     }

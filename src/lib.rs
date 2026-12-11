@@ -102,8 +102,9 @@ pub fn init_with_config(
             log_format,
             &log_level,
             config.span_filter,
+            config.filter,
         ),
-        None => tracing::stdout::init(log_format, &log_level),
+        None => tracing::stdout::init(log_format, &log_level, config.filter),
     };
 
     // Initialize metrics based on backend

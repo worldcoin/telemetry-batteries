@@ -10,6 +10,8 @@ use opentelemetry_datadog::DatadogPropagator;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+use super::filtered_registry;
+
 use super::TracingShutdownHandle;
 
 pub(crate) const DEFAULT_DATADOG_AGENT_ENDPOINT: &str = "http://localhost:8126";
@@ -27,6 +29,7 @@ pub(crate) fn init(
     log_format: LogFormat,
     log_level: &str,
     span_filter: Targets,
+    filter: Option<Targets>,
 ) -> TracingShutdownHandle {
     opentelemetry::global::set_text_map_propagator(DatadogPropagator::new());
 
@@ -39,7 +42,7 @@ pub(crate) fn init(
         log_level,
         span_filter,
     );
-    tracing_subscriber::registry().with(dd_layer).init();
+    filtered_registry(filter).with(dd_layer).init();
 
     TracingShutdownHandle::new(provider)
 }
