@@ -137,7 +137,7 @@ impl Drop for TracingShutdownHandle {
             Flush::Completed => {}
             Flush::Incomplete { unexported_spans } => tracing::warn!(
                 unexported_spans,
-                "spans were not exported before shutdown"
+                "spans were not confirmed exported at shutdown"
             ),
             Flush::Failed {
                 error,
@@ -150,7 +150,7 @@ impl Drop for TracingShutdownHandle {
             Flush::TimedOut { unexported_spans } => tracing::warn!(
                 timeout_ms,
                 unexported_spans,
-                "flushing spans at shutdown timed out; spans not delivered by now are lost if the process exits"
+                "flushing spans at shutdown timed out; spans not confirmed exported by now are lost if the process exits"
             ),
         }
     }
