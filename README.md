@@ -285,7 +285,7 @@ cargo run
 For distributed tracing with Axum, enable the `axum` feature:
 
 ```toml
-telemetry-batteries = { version = "0.4", features = ["axum"] }
+telemetry-batteries = { version = "0.5", features = ["axum"] }
 ```
 
 Then use the route-aware constructor:
