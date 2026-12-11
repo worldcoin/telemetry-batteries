@@ -6,7 +6,6 @@ use std::{net::UdpSocket, time::Duration};
 
 use telemetry_batteries::{
     MetricsBackend, MetricsConfig, StatsdConfig, TelemetryConfig,
-    TelemetryPreset,
 };
 
 #[test]
@@ -16,7 +15,6 @@ fn relative_gauge_updates_are_sent_as_the_current_value() {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let config = TelemetryConfig {
-        preset: TelemetryPreset::None,
         metrics: MetricsConfig {
             backend: MetricsBackend::Statsd,
             statsd: StatsdConfig {
