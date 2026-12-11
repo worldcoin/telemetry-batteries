@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -26,6 +27,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 use crate::config::LogFormat;
+use crate::tracing::export::{CountingExporter, EndedSpanCounter, SpanStats};
 use crate::tracing::id_generator::ReducedIdGenerator;
 use crate::tracing::{
     WriteAdapter, opentelemetry_span_id, opentelemetry_trace_id,
@@ -39,7 +41,7 @@ pub fn datadog_layer<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let provider = datadog_provider(service_name, endpoint);
+    let (provider, _stats) = datadog_provider(service_name, endpoint);
     let otel_layer =
         tracing_opentelemetry::OpenTelemetryLayer::new(tracer(&provider));
     let format_layer = datadog_format_layer(log_format);
@@ -62,7 +64,7 @@ pub fn datadog_layer_with_filters<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let provider = datadog_provider(service_name, endpoint);
+    let (provider, _stats) = datadog_provider(service_name, endpoint);
     let layer = filtered_layers(
         tracer(&provider),
         log_format,
@@ -74,13 +76,13 @@ where
     (layer, provider)
 }
 
-fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
+pub(crate) fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
     // Use a static string for the tracer name since provider.tracer() requires 'static
     provider.tracer("telemetry-batteries")
 }
 
 /// Log and span layers, each behind its own filter.
-fn filtered_layers<S, W>(
+pub(crate) fn filtered_layers<S, W>(
     tracer: SdkTracer,
     log_format: LogFormat,
     log_filter: &str,
@@ -103,7 +105,10 @@ where
     deprecated,
     reason = "no OTel-native Datadog exporter replacement yet"
 )]
-fn datadog_provider(service_name: &str, endpoint: &str) -> SdkTracerProvider {
+pub(crate) fn datadog_provider(
+    service_name: &str,
+    endpoint: &str,
+) -> (SdkTracerProvider, Arc<SpanStats>) {
     // Small hack https://github.com/will-bank/datadog-tracing/blob/30cdfba8d00caa04f6ac8e304f76403a5eb97129/src/tracer.rs#L29
     // Until https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/7 is resolved
     // seems to prevent client reuse and avoid the errors in question
@@ -145,11 +150,14 @@ fn datadog_provider(service_name: &str, endpoint: &str) -> SdkTracerProvider {
         .with_max_export_timeout(Duration::from_secs(30))
         .build();
 
+    let stats = Arc::new(SpanStats::default());
+    let exporter = CountingExporter::new(exporter, Arc::clone(&stats));
     let batch_processor = BatchSpanProcessor::builder(exporter, Tokio)
         .with_batch_config(batch_config)
         .build();
 
     let provider = SdkTracerProvider::builder()
+        .with_span_processor(EndedSpanCounter(Arc::clone(&stats)))
         .with_span_processor(batch_processor)
         .with_sampler(Sampler::AlwaysOn)
         .with_id_generator(ReducedIdGenerator)
@@ -158,7 +166,7 @@ fn datadog_provider(service_name: &str, endpoint: &str) -> SdkTracerProvider {
     // Set as global tracer provider
     opentelemetry::global::set_tracer_provider(provider.clone());
 
-    provider
+    (provider, stats)
 }
 
 /// Create a format layer for Datadog.
