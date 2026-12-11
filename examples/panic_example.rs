@@ -2,7 +2,7 @@ use telemetry_batteries::TopLevelResultExt;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    let _guard = telemetry_batteries::init()?;
+    let _guard = telemetry_batteries::init();
 
     let _ = tokio::spawn(async { panic!("this is a panic in a tokio task!") })
         .await;

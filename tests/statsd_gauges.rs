@@ -27,7 +27,7 @@ fn relative_gauge_updates_are_sent_as_the_current_value() {
                 .build(),
         )
         .build();
-    let guard = telemetry_batteries::init_with_config(config).unwrap();
+    let guard = telemetry_batteries::init_with_config(config);
 
     // Separate handles for the same key share one value, as `gauge!` at different call sites do.
     metrics::gauge!("active").increment(2.0);

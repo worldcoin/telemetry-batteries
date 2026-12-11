@@ -32,7 +32,7 @@ async fn datadog_integration() -> eyre::Result<()> {
             .service_name("datadog-integration-test".to_owned())
             .log_format(LogFormat::DatadogJson)
             .build(),
-    )?;
+    );
 
     let app = Router::new()
         .route("/trace", get(trace_ids))
