@@ -317,7 +317,7 @@ impl TelemetryConfig {
     /// | Variable | Values | Default |
     /// |----------|--------|---------|
     /// | `DD_SERVICE` | string | enables Datadog when set |
-    /// | `DD_TRACE_AGENT_URL` | `http://` url | derived from `DD_AGENT_HOST` |
+    /// | `DD_TRACE_AGENT_URL` | `http://` url, `https://` with a TLS feature | derived from `DD_AGENT_HOST` |
     /// | `DD_AGENT_HOST` | hostname/IP | `localhost` |
     /// | `DD_TRACE_AGENT_PORT` | port | `8126` |
     /// | `DD_TRACE_ENABLED` | true/false/1/0 | `true` |
@@ -508,19 +508,32 @@ fn trace_agent_endpoint(
     if url.is_some() && from_host.is_none() {
         // The value is not echoed: an agent URL can carry credentials.
         eyre::bail!(
-            "unsupported DD_TRACE_AGENT_URL: only http://host[:port] is supported; \
+            "unsupported DD_TRACE_AGENT_URL: expected http://host[:port], \
+             or https:// with the `rustls` or `native-tls` feature; \
              set DD_AGENT_HOST to reach the agent over HTTP"
         );
     }
     Ok(from_host)
 }
 
-/// Whether the exporter can post to `url`: plain HTTP to a named host,
-/// judged by the URL parser the exporter itself uses.
+/// Whether the exporter can post to `url`: HTTP to a named host, or HTTPS
+/// when the crate is built with TLS, judged by the URL parser the exporter
+/// itself uses.
 fn is_usable_agent_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .is_ok_and(|url| url.scheme() == "http" && url.has_host())
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        let scheme_supported = match url.scheme() {
+            "http" => true,
+            "https" => HTTPS_SUPPORTED,
+            _ => false,
+        };
+        scheme_supported && url.has_host()
+    })
 }
+
+/// The HTTP client is built without TLS unless one of these features asks
+/// for it.
+const HTTPS_SUPPORTED: bool =
+    cfg!(any(feature = "rustls", feature = "native-tls"));
 
 /// A host as it appears in a URL: IPv6 literals in brackets.
 fn url_host(host: &str) -> String {
@@ -805,21 +818,47 @@ mod tests {
 
     const AGENT_SOCKET: &str = "unix:///var/run/datadog/apm.socket";
 
+    const UNSUPPORTED_AGENT_URL: &str = "unsupported DD_TRACE_AGENT_URL: expected http://host[:port], \
+         or https:// with the `rustls` or `native-tls` feature; \
+         set DD_AGENT_HOST to reach the agent over HTTP";
+
     #[test]
     fn rejects_a_trace_agent_url_the_exporter_cannot_post_to() {
-        for url in [AGENT_SOCKET, "https://agent:8126"] {
-            let error = config(&[
-                ("DD_SERVICE", "accounts-api"),
-                ("DD_TRACE_AGENT_URL", url),
-            ])
-            .unwrap_err();
+        let error = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", AGENT_SOCKET),
+        ])
+        .unwrap_err();
 
-            assert_eq!(
-                error.to_string(),
-                "unsupported DD_TRACE_AGENT_URL: only http://host[:port] is supported; \
-                 set DD_AGENT_HOST to reach the agent over HTTP"
-            );
-        }
+        assert_eq!(error.to_string(), UNSUPPORTED_AGENT_URL);
+    }
+
+    #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
+    #[test]
+    fn rejects_an_https_trace_agent_url_without_a_tls_feature() {
+        let error = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", "https://agent:8126"),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), UNSUPPORTED_AGENT_URL);
+    }
+
+    #[cfg(any(feature = "rustls", feature = "native-tls"))]
+    #[test]
+    fn accepts_an_https_trace_agent_url_with_a_tls_feature() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", "https://agent:8126"),
+            ("DD_AGENT_HOST", "10.20.30.40"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("https://agent:8126")
+        );
     }
 
     #[test]

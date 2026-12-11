@@ -13,6 +13,9 @@ axum = ["dep:axum"]
 metrics-statsd = ["dep:metrics-exporter-statsd", "dep:cadence"]
 metrics-prometheus = ["dep:metrics-exporter-prometheus"]
 reqwest-middleware = ["dep:reqwest-middleware"]
+# TLS for an `https://` Datadog agent endpoint.
+rustls = ["reqwest/rustls"]
+native-tls = ["reqwest/native-tls"]
 
 [dependencies]
 async-trait = "0.1"
