@@ -14,19 +14,19 @@ fn relative_gauge_updates_are_sent_as_the_current_value() {
     agent
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
-    let config = TelemetryConfig {
-        metrics: MetricsConfig {
-            backend: MetricsBackend::Statsd,
-            statsd: StatsdConfig {
-                host: "127.0.0.1".to_owned(),
-                port: agent.local_addr().unwrap().port(),
-                flush_interval: Duration::from_millis(50),
-                ..StatsdConfig::default()
-            },
-            ..MetricsConfig::default()
-        },
-        ..TelemetryConfig::default()
-    };
+    let statsd = StatsdConfig::builder()
+        .host("127.0.0.1".to_owned())
+        .port(agent.local_addr().unwrap().port())
+        .flush_interval(Duration::from_millis(50))
+        .build();
+    let config = TelemetryConfig::builder()
+        .metrics(
+            MetricsConfig::builder()
+                .backend(MetricsBackend::Statsd)
+                .statsd(statsd)
+                .build(),
+        )
+        .build();
     let guard = telemetry_batteries::init_with_config(config).unwrap();
 
     // Separate handles for the same key share one value, as `gauge!` at different call sites do.
