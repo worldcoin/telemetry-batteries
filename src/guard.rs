@@ -37,10 +37,11 @@ impl TelemetryGuard {
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         tracing::info!("Shutting down telemetry");
-        // Flush metrics first, so a flush failure can still be logged.
+        // Spans first: the final export updates counters that the metrics
+        // flush below should still send. Logging keeps working after the
+        // tracer provider is shut down, so a metrics flush failure is logged.
+        drop(self.tracing_handle.take());
         #[cfg(feature = "metrics-statsd")]
         drop(self.metrics_handle.statsd.take());
-        // Explicitly drop to trigger TracingShutdownHandle::drop()
-        drop(self.tracing_handle.take());
     }
 }

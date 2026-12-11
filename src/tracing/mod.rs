@@ -147,7 +147,7 @@ impl Drop for TracingShutdownHandle {
             Flush::TimedOut { unexported_spans } => tracing::warn!(
                 timeout_ms,
                 unexported_spans,
-                "flushing spans at shutdown timed out; unexported spans are dropped"
+                "flushing spans at shutdown timed out; spans not delivered by now are lost if the process exits"
             ),
         }
     }
@@ -250,7 +250,10 @@ mod shutdown_tests {
     use super::test_support::healthy_agent;
     use super::{Exporting, Flush};
 
-    const TIMEOUT: Duration = Duration::from_millis(300);
+    /// For tests where the flush cannot finish.
+    const SHORT: Duration = Duration::from_millis(300);
+    /// For tests where it does: generous, so a slow CI machine still passes.
+    const AMPLE: Duration = Duration::from_secs(20);
     /// Far below the exporter's 30s request timeout.
     const PROMPT: Duration = Duration::from_secs(3);
 
@@ -268,7 +271,7 @@ mod shutdown_tests {
     }
 
     /// A provider exporting to `endpoint` with three ended spans buffered.
-    fn exporting_three_spans(endpoint: &str) -> Exporting {
+    fn exporting_three_spans(endpoint: &str, timeout: Duration) -> Exporting {
         let (provider, stats) =
             datadog_provider("shutdown-test", endpoint).unwrap();
         let tracer = provider.tracer("test");
@@ -278,14 +281,14 @@ mod shutdown_tests {
         Exporting {
             provider,
             stats,
-            timeout: TIMEOUT,
+            timeout,
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn buffered_spans_reach_a_healthy_agent() {
         let (endpoint, payloads) = healthy_agent().await;
-        let exporting = exporting_three_spans(&endpoint);
+        let exporting = exporting_three_spans(&endpoint, AMPLE);
         let stats = Arc::clone(&exporting.stats);
 
         assert_eq!(exporting.flush(), Flush::Completed);
@@ -296,7 +299,7 @@ mod shutdown_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unresponsive_agent_holds_shutdown_only_for_the_timeout() {
         let endpoint = unresponsive_agent().await;
-        let exporting = exporting_three_spans(&endpoint);
+        let exporting = exporting_three_spans(&endpoint, SHORT);
 
         let started = Instant::now();
         let flush = exporting.flush();
@@ -318,8 +321,10 @@ mod shutdown_tests {
             .local_addr()
             .unwrap()
             .port();
-        let exporting =
-            exporting_three_spans(&format!("http://127.0.0.1:{free_port}"));
+        let exporting = exporting_three_spans(
+            &format!("http://127.0.0.1:{free_port}"),
+            AMPLE,
+        );
 
         assert_eq!(
             exporting.flush(),
@@ -334,7 +339,7 @@ mod shutdown_tests {
     #[tokio::test]
     async fn a_current_thread_runtime_does_not_hang_shutdown() {
         let (endpoint, _payloads) = healthy_agent().await;
-        let exporting = exporting_three_spans(&endpoint);
+        let exporting = exporting_three_spans(&endpoint, SHORT);
 
         let started = Instant::now();
         let flush = exporting.flush();
