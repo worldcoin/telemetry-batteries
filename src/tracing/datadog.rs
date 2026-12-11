@@ -1,12 +1,13 @@
 //! Datadog tracing initialization.
 
 use crate::config::LogFormat;
-use crate::tracing::layers::datadog::datadog_layer_with_log_filter;
+use crate::tracing::layers::datadog::datadog_layer_with_filters;
 #[expect(
     deprecated,
     reason = "no OTel-native Datadog exporter replacement yet"
 )]
 use opentelemetry_datadog::DatadogPropagator;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use super::TracingShutdownHandle;
@@ -25,16 +26,18 @@ pub(crate) fn init(
     service_name: &str,
     log_format: LogFormat,
     log_level: &str,
+    span_filter: Targets,
 ) -> TracingShutdownHandle {
     opentelemetry::global::set_text_map_propagator(DatadogPropagator::new());
 
     let endpoint = endpoint.unwrap_or(DEFAULT_DATADOG_AGENT_ENDPOINT);
 
-    let (dd_layer, provider) = datadog_layer_with_log_filter(
+    let (dd_layer, provider) = datadog_layer_with_filters(
         service_name,
         endpoint,
         log_format,
         log_level,
+        span_filter,
     );
     tracing_subscriber::registry().with(dd_layer).init();
 

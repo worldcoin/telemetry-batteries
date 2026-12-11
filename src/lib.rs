@@ -36,6 +36,7 @@ pub mod reexports {
     pub use ::reqwest;
     #[cfg(feature = "reqwest-middleware")]
     pub use ::reqwest_middleware;
+    pub use ::tracing_subscriber;
 }
 
 /// Initialize telemetry from environment variables.
@@ -100,6 +101,7 @@ pub fn init_with_config(
             service_name,
             log_format,
             &log_level,
+            config.span_filter,
         ),
         None => tracing::stdout::init(log_format, &log_level),
     };

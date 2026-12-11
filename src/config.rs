@@ -8,6 +8,8 @@ use std::{
 
 use bon::Builder;
 use eyre::eyre;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
 
 /// Log output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -193,9 +195,29 @@ pub struct TelemetryConfig {
     #[builder(default = true)]
     pub tracing_enabled: bool,
 
+    /// Which spans are exported, by target and level. Defaults to `INFO` and
+    /// above for every target, so dependency `DEBUG` and `TRACE` spans stay
+    /// local. Log output is filtered separately, by `RUST_LOG`.
+    ///
+    /// ```
+    /// use telemetry_batteries::reexports::tracing_subscriber::filter::Targets;
+    /// use tracing::Level;
+    ///
+    /// // Also export this crate's DEBUG spans.
+    /// let span_filter = Targets::new()
+    ///     .with_default(Level::INFO)
+    ///     .with_target("my_service", Level::DEBUG);
+    /// ```
+    #[builder(default = default_span_filter())]
+    pub span_filter: Targets,
+
     /// Metrics configuration.
     #[builder(default)]
     pub metrics: MetricsConfig,
+}
+
+fn default_span_filter() -> Targets {
+    Targets::new().with_default(Level::INFO)
 }
 
 impl Default for TelemetryConfig {
@@ -205,6 +227,7 @@ impl Default for TelemetryConfig {
             log_format: None,
             datadog_endpoint: None,
             tracing_enabled: true,
+            span_filter: default_span_filter(),
             metrics: MetricsConfig::default(),
         }
     }
@@ -366,6 +389,7 @@ impl TelemetryConfig {
             log_format,
             datadog_endpoint,
             tracing_enabled,
+            span_filter: default_span_filter(),
             metrics,
         })
     }

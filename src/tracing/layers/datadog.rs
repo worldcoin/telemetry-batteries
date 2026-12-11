@@ -10,12 +10,14 @@ use opentelemetry_datadog::ApiVersion;
 use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{
-    BatchConfigBuilder, Sampler, SdkTracerProvider,
+    BatchConfigBuilder, Sampler, SdkTracer, SdkTracerProvider,
 };
 use serde::Serializer;
 use serde::ser::SerializeMap;
 use tracing::{Event, Subscriber};
 use tracing_serde::AsSerde;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{
     FmtContext, FormatEvent, FormatFields, FormattedFields,
@@ -38,35 +40,63 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let provider = datadog_provider(service_name, endpoint);
-    // Use a static string for the tracer name since provider.tracer() requires 'static
-    let tracer = provider.tracer("telemetry-batteries");
-    let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer);
+    let otel_layer =
+        tracing_opentelemetry::OpenTelemetryLayer::new(tracer(&provider));
     let format_layer = datadog_format_layer(log_format);
 
     (format_layer.and_then(otel_layer), provider)
 }
 
-/// Create a Datadog layer where `log_level` filters only log output.
+/// Create a Datadog layer with separate filters for log output and exported spans.
 ///
-/// OpenTelemetry span export remains unfiltered so low-level spans can still
-/// be propagated/exported even when logs default to `info`.
-pub fn datadog_layer_with_log_filter<S>(
+/// `log_filter` uses [`EnvFilter`] directives and applies to log lines only.
+/// `span_filter` decides which spans reach the Datadog Agent, so verbose
+/// dependency spans are not exported just because they exist.
+pub fn datadog_layer_with_filters<S>(
     service_name: &str,
     endpoint: &str,
     log_format: LogFormat,
-    log_level: &str,
+    log_filter: &str,
+    span_filter: Targets,
 ) -> (impl Layer<S>, SdkTracerProvider)
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let provider = datadog_provider(service_name, endpoint);
-    // Use a static string for the tracer name since provider.tracer() requires 'static
-    let tracer = provider.tracer("telemetry-batteries");
-    let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer);
-    let format_layer =
-        datadog_format_layer(log_format).with_filter(EnvFilter::new(log_level));
+    let layer = filtered_layers(
+        tracer(&provider),
+        log_format,
+        log_filter,
+        span_filter,
+        std::io::stdout,
+    );
 
-    (format_layer.and_then(otel_layer), provider)
+    (layer, provider)
+}
+
+fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
+    // Use a static string for the tracer name since provider.tracer() requires 'static
+    provider.tracer("telemetry-batteries")
+}
+
+/// Log and span layers, each behind its own filter.
+fn filtered_layers<S, W>(
+    tracer: SdkTracer,
+    log_format: LogFormat,
+    log_filter: &str,
+    span_filter: Targets,
+    writer: W,
+) -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer)
+        .with_filter(span_filter);
+    let format_layer = format_layer_with_writer(log_format, writer)
+        .with_filter(EnvFilter::new(log_filter));
+
+    format_layer.and_then(otel_layer)
 }
 
 #[expect(
@@ -141,24 +171,31 @@ pub fn datadog_format_layer<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    format_layer_with_writer(log_format, std::io::stdout)
+}
+
+fn format_layer_with_writer<S, W>(
+    log_format: LogFormat,
+    writer: W,
+) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let layer = fmt::Layer::new().with_writer(writer);
     match log_format {
         LogFormat::DatadogJson => {
-            Box::new(fmt::Layer::new().json().event_format(DatadogFormat))
+            Box::new(layer.json().event_format(DatadogFormat))
         }
         LogFormat::Pretty => Box::new(
-            fmt::Layer::new()
-                .with_writer(std::io::stdout)
+            layer
                 .pretty()
                 .with_target(false)
                 .with_line_number(true)
                 .with_file(true),
         ),
-        LogFormat::Json => {
-            Box::new(fmt::Layer::new().with_writer(std::io::stdout).json())
-        }
-        LogFormat::Compact => {
-            Box::new(fmt::Layer::new().with_writer(std::io::stdout).compact())
-        }
+        LogFormat::Json => Box::new(layer.json()),
+        LogFormat::Compact => Box::new(layer.compact()),
     }
 }
 
@@ -384,5 +421,173 @@ mod tests {
         let log = parse_log_line(&buf.contents());
         assert_eq!(log["message"], "with override");
         assert_eq!(log["user"], "from_event");
+    }
+
+    mod filters {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{
+            InMemorySpanExporter, SdkTracerProvider, SpanData,
+        };
+        use tracing::{Level, Subscriber};
+        use tracing_subscriber::filter::Targets;
+        use tracing_subscriber::prelude::*;
+
+        use super::{BufWriter, parse_log_line};
+        use crate::config::{LogFormat, TelemetryConfig};
+        use crate::tracing::layers::datadog::filtered_layers;
+        use crate::tracing::middleware::make_span_from_request;
+
+        struct Telemetry {
+            logs: BufWriter,
+            spans: InMemorySpanExporter,
+            // Dropping the provider shuts the exporter down.
+            _provider: SdkTracerProvider,
+        }
+
+        impl Telemetry {
+            /// The layers `init` installs for Datadog, writing to memory.
+            fn subscriber(
+                log_filter: &str,
+                span_filter: Targets,
+            ) -> (impl Subscriber + Send + Sync, Self) {
+                let logs = BufWriter::new();
+                let spans = InMemorySpanExporter::default();
+                let provider = SdkTracerProvider::builder()
+                    .with_simple_exporter(spans.clone())
+                    .build();
+                let layers = filtered_layers(
+                    provider.tracer("test"),
+                    LogFormat::DatadogJson,
+                    log_filter,
+                    span_filter,
+                    logs.clone(),
+                );
+
+                (
+                    tracing_subscriber::registry().with(layers),
+                    Self {
+                        logs,
+                        spans,
+                        _provider: provider,
+                    },
+                )
+            }
+
+            fn exported(&self) -> Vec<SpanData> {
+                self.spans.get_finished_spans().unwrap()
+            }
+
+            fn exported_names(&self) -> Vec<String> {
+                let mut names: Vec<_> = self
+                    .exported()
+                    .into_iter()
+                    .map(|span| span.name.into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+        }
+
+        fn default_span_filter() -> Targets {
+            TelemetryConfig::default().span_filter
+        }
+
+        /// A handler span, a dependency's DEBUG span inside it, and an
+        /// application span inside that.
+        fn handle_request_through_a_verbose_dependency() {
+            let _handler = tracing::info_span!("handler").entered();
+            let _transport = tracing::debug_span!(
+                target: "rpc_client",
+                "transport",
+                url = "https://rpc.example/v1/secret-key"
+            )
+            .entered();
+            tracing::debug!(target: "rpc_client", "sending request");
+            let _query = tracing::info_span!("query").entered();
+        }
+
+        #[test]
+        fn verbose_dependency_spans_are_not_exported_by_default() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", default_span_filter());
+
+            tracing::subscriber::with_default(
+                subscriber,
+                handle_request_through_a_verbose_dependency,
+            );
+
+            assert_eq!(telemetry.exported_names(), ["handler", "query"]);
+        }
+
+        #[test]
+        fn a_span_below_a_dropped_span_is_parented_to_the_exported_ancestor() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", default_span_filter());
+
+            tracing::subscriber::with_default(
+                subscriber,
+                handle_request_through_a_verbose_dependency,
+            );
+
+            let exported = telemetry.exported();
+            let span = |name: &str| {
+                exported.iter().find(|span| span.name == name).unwrap()
+            };
+            assert_eq!(
+                span("query").parent_span_id,
+                span("handler").span_context.span_id()
+            );
+        }
+
+        #[test]
+        fn the_span_filter_can_export_a_targets_verbose_spans() {
+            let span_filter =
+                default_span_filter().with_target("rpc_client", Level::DEBUG);
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", span_filter);
+
+            tracing::subscriber::with_default(
+                subscriber,
+                handle_request_through_a_verbose_dependency,
+            );
+
+            assert_eq!(
+                telemetry.exported_names(),
+                ["handler", "query", "transport"]
+            );
+        }
+
+        #[test]
+        fn the_request_span_is_exported_by_default() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", default_span_filter());
+            let request = http::Request::get("/orders").body(()).unwrap();
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _request = make_span_from_request(&request).entered();
+            });
+
+            assert_eq!(telemetry.exported_names(), ["GET"]);
+        }
+
+        #[test]
+        fn logs_inside_a_dropped_span_correlate_with_the_exported_ancestor() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("debug", default_span_filter());
+
+            tracing::subscriber::with_default(
+                subscriber,
+                handle_request_through_a_verbose_dependency,
+            );
+
+            let log = parse_log_line(&telemetry.logs.contents());
+            let exported = telemetry.exported();
+            let handler =
+                exported.iter().find(|span| span.name == "handler").unwrap();
+            let handler_id =
+                u64::from_be_bytes(handler.span_context.span_id().to_bytes());
+            assert_eq!(log["message"], "sending request");
+            assert_eq!(log["dd.span_id"], handler_id.to_string());
+        }
     }
 }
