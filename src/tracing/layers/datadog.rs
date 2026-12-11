@@ -17,6 +17,7 @@ use serde::Serializer;
 use serde::ser::SerializeMap;
 use time::OffsetDateTime;
 use time::macros::format_description;
+use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing::{Event, Subscriber};
 use tracing_serde::AsSerde;
@@ -103,17 +104,34 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    // A second instance of the log filter: `EnvFilter` cannot be cloned.
-    let interest = CallsiteInterest {
-        logs: EnvFilter::new(log_filter),
-        spans: span_filter.clone(),
-    };
     let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer)
         .with_filter(span_filter);
     let format_layer = format_layer_with_writer(log_format, writer)
         .with_filter(EnvFilter::new(log_filter));
 
-    format_layer.and_then(otel_layer).and_then(interest)
+    format_layer.and_then(otel_layer)
+}
+
+/// The layers the standard initialization installs: the filtered log and
+/// span layers, with their callsite interest decided by [`CallsiteInterest`].
+///
+/// Not for the public constructors: a layer that switches callsites off does
+/// so for every other layer of the application's subscriber too.
+pub(crate) fn standard_layers<S, W>(
+    tracer: SdkTracer,
+    log_format: LogFormat,
+    log_filter: &str,
+    span_filter: Targets,
+    filter: Option<Targets>,
+    writer: W,
+) -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let interest = CallsiteInterest::new(log_filter, &span_filter, filter);
+    filtered_layers(tracer, log_format, log_filter, span_filter, writer)
+        .and_then(interest)
 }
 
 /// Decides once per callsite whether the log or the span filter could ever
@@ -131,18 +149,55 @@ where
 /// next event would be judged by the stale verdict and could be dropped
 /// (https://github.com/tokio-rs/tracing/issues/2519). Checking every time
 /// overwrites the state first.
+///
+/// A log filter with span-scoped directives (`[span{field=value}]=level`)
+/// gets no such layer: `EnvFilter` enables the spans those directives name
+/// through its own cached interest, which re-checking would bypass.
 struct CallsiteInterest {
     logs: EnvFilter,
     spans: Targets,
+    /// The application's own filter, which sits below these layers. What it
+    /// rejects is wanted by nobody, whatever the other two say.
+    allowed: Option<Targets>,
 }
 
 impl CallsiteInterest {
+    fn new(
+        log_filter: &str,
+        span_filter: &Targets,
+        filter: Option<Targets>,
+    ) -> Option<Self> {
+        let span_scoped = log_filter.contains('[');
+        (!span_scoped).then(|| Self {
+            // A second instance of the log filter: `EnvFilter` cannot be
+            // cloned.
+            logs: EnvFilter::new(log_filter),
+            spans: span_filter.clone(),
+            allowed: filter,
+        })
+    }
+
+    /// The most verbose level either filter lets through, if both say.
+    fn max_level<S>(&self) -> Option<LevelFilter>
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        let logs = Filter::<S>::max_level_hint(&self.logs)?;
+        let spans = Filter::<S>::max_level_hint(&self.spans)?;
+        Some(logs.max(spans))
+    }
+
     fn wanted<S>(&self, metadata: &'static tracing::Metadata<'static>) -> bool
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
-        !Filter::<S>::callsite_enabled(&self.logs, metadata).is_never()
-            || !Filter::<S>::callsite_enabled(&self.spans, metadata).is_never()
+        let allowed = self.allowed.as_ref().is_none_or(|allowed| {
+            !Filter::<S>::callsite_enabled(allowed, metadata).is_never()
+        });
+        allowed
+            && (!Filter::<S>::callsite_enabled(&self.logs, metadata).is_never()
+                || !Filter::<S>::callsite_enabled(&self.spans, metadata)
+                    .is_never())
     }
 }
 
@@ -159,6 +214,23 @@ where
         } else {
             Interest::never()
         }
+    }
+
+    /// For checks that have no callsite, such as those of the `log` bridge:
+    /// rejects what is too verbose for both filters.
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.max_level::<S>()
+            .is_none_or(|max_level| *metadata.level() <= max_level)
+    }
+
+    /// Without it the subscriber has no level hint, and the `log` bridge
+    /// forwards records of every level.
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.max_level::<S>()
     }
 }
 
@@ -586,7 +658,9 @@ mod tests {
         use super::{BufWriter, parse_log_line};
         use crate::config::{LogFormat, TelemetryConfig};
         use crate::tracing::filtered_registry;
-        use crate::tracing::layers::datadog::filtered_layers;
+        use crate::tracing::layers::datadog::{
+            CallsiteInterest, standard_layers,
+        };
         use crate::tracing::middleware::make_span_from_request;
 
         struct Telemetry {
@@ -615,11 +689,12 @@ mod tests {
                 let provider = SdkTracerProvider::builder()
                     .with_simple_exporter(spans.clone())
                     .build();
-                let layers = filtered_layers(
+                let layers = standard_layers(
                     provider.tracer("test"),
                     LogFormat::DatadogJson,
                     log_filter,
                     span_filter,
+                    filter.clone(),
                     logs.clone(),
                 );
 
@@ -696,6 +771,26 @@ mod tests {
             assert_eq!(
                 span("query").parent_span_id,
                 span("handler").span_context.span_id()
+            );
+        }
+
+        /// `EnvFilter` enables the spans a span-scoped directive names
+        /// through its cached callsite interest, so those filters keep it.
+        #[test]
+        fn span_scoped_log_directives_keep_the_filters_own_callsite_interest() {
+            let spans = default_span_filter();
+
+            assert!(
+                CallsiteInterest::new("info,my_service=debug", &spans, None)
+                    .is_some()
+            );
+            assert!(
+                CallsiteInterest::new(
+                    "error,[scope{flag=true}]=debug",
+                    &spans,
+                    None
+                )
+                .is_none()
             );
         }
 
@@ -805,7 +900,9 @@ mod tests {
 
             tracing::subscriber::with_default(subscriber, || {
                 log_progress();
-                let _ = tracing::enabled!(target: "other_target", Level::DEBUG);
+                // Wanted by the log filter only, so the two filters disagree.
+                let _ =
+                    tracing::enabled!(target: "verbose_target", Level::DEBUG);
                 log_progress();
             });
 
