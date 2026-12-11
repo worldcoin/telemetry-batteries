@@ -12,6 +12,16 @@ pub(crate) use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::io;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub use tracing_subscriber::Registry;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::{Layered, SubscriberExt};
+
+/// A registry behind the application's own filter. Layers added on top only
+/// see what the filter lets through, so it applies to logs and spans alike.
+pub(crate) fn filtered_registry(
+    filter: Option<Targets>,
+) -> Layered<Option<Targets>, Registry> {
+    tracing_subscriber::registry().with(filter)
+}
 
 /// Handle that shuts down the tracing provider when dropped.
 #[must_use]
@@ -123,5 +133,46 @@ impl io::Write for WriteAdapter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    /// Collects log output in memory.
+    #[derive(Clone)]
+    pub(crate) struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl BufWriter {
+        pub(crate) fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        pub(crate) fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for BufWriter {
+        type Writer = BufWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 }
