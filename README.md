@@ -78,7 +78,7 @@ the Datadog integration.
 | `DD_TRACE_AGENT_URL` | `http://host[:port]` | derived from `DD_AGENT_HOST` |
 | `DD_AGENT_HOST` | hostname or IP | `localhost` |
 | `DD_TRACE_AGENT_PORT` | port | `8126` |
-| `DD_TRACE_ENABLED` | `true`, `false` | `true` |
+| `DD_TRACE_ENABLED` | `true`, `false`, `1`, `0` | `true` |
 | `OTEL_TRACES_EXPORTER` | `none` | - |
 | `RUST_LOG` | [EnvFilter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) | `info` |
 | `LOG_FORMAT` | `pretty`, `json`, `compact`, `datadog_json` | `pretty`, or `datadog_json` with Datadog |
@@ -87,6 +87,14 @@ the Datadog integration.
 `DD_TRACE_ENABLED=false` disables distributed span export without disabling log
 output. The standard OpenTelemetry setting takes precedence when both are set.
 Use `RUST_LOG=off` to disable logs.
+`TelemetryConfig::log_filter` sets the log filter in code; it takes precedence
+over `RUST_LOG`.
+
+Spans are posted to the agent over plain HTTP. A `DD_TRACE_AGENT_URL` that is a
+Unix socket (which the Datadog admission controller injects in socket mode) or
+HTTPS cannot be used: `DD_AGENT_HOST` is used instead when it is set, and
+otherwise startup fails if spans would be exported. On Kubernetes, expose the
+agent's trace port on the node and pass the node IP as `DD_AGENT_HOST`.
 
 ### Exported Spans
 
@@ -260,7 +268,6 @@ The middleware automatically:
 - Names the span from the HTTP method and matched route template
 - Records the matched route as `http.route`
 - Extracts trace context from incoming headers (e.g., `traceparent`)
-- Injects trace context into response headers
 
 Use `TraceLayer::new()` for framework-neutral Tower services. A custom
 low-cardinality route template can be supplied with `with_route_extractor`.
