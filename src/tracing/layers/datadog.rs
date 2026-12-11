@@ -2,16 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use opentelemetry::trace::TracerProvider;
+use opentelemetry::trace::{SpanKind, TracerProvider};
 #[expect(
     deprecated,
     reason = "no OTel-native Datadog exporter replacement yet"
 )]
-use opentelemetry_datadog::ApiVersion;
+use opentelemetry_datadog::{ApiVersion, ModelConfig};
 use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{
-    BatchConfigBuilder, Sampler, SdkTracer, SdkTracerProvider,
+    BatchConfigBuilder, Sampler, SdkTracer, SdkTracerProvider, SpanData,
 };
 use serde::Serializer;
 use serde::ser::SerializeMap;
@@ -129,6 +129,7 @@ pub(crate) fn datadog_provider(
         .with_agent_endpoint(endpoint)
         .with_service_name(service_name)
         .with_api_version(ApiVersion::Version05)
+        .with_name_mapping(operation_name)
         .build_exporter()
         .expect("failed to build OpenTelemetry datadog exporter");
 
@@ -169,6 +170,31 @@ pub(crate) fn datadog_provider(
     opentelemetry::global::set_tracer_provider(provider.clone());
 
     (provider, stats)
+}
+
+/// The Datadog operation name: the kind of work a span is. The resource (the
+/// span's own name) says which instance of it.
+///
+/// The exporter's default is the tracer name, which gives every span of every
+/// service the same operation.
+#[expect(
+    deprecated,
+    reason = "no OTel-native Datadog exporter replacement yet"
+)]
+fn operation_name<'a>(span: &'a SpanData, _config: &'a ModelConfig) -> &'a str {
+    let is_http = span
+        .attributes
+        .iter()
+        .any(|attribute| attribute.key.as_str() == "http.request.method");
+    match (&span.span_kind, is_http) {
+        (SpanKind::Server, true) => "http.server.request",
+        (SpanKind::Client, true) => "http.client.request",
+        (SpanKind::Server, false) => "server.request",
+        (SpanKind::Client, false) => "client.request",
+        (SpanKind::Producer, _) => "producer",
+        (SpanKind::Consumer, _) => "consumer",
+        (SpanKind::Internal, _) => "internal",
+    }
 }
 
 /// Create a format layer for Datadog.
@@ -597,6 +623,62 @@ mod tests {
                 u64::from_be_bytes(handler.span_context.span_id().to_bytes());
             assert_eq!(log["message"], "sending request");
             assert_eq!(log["dd.span_id"], handler_id.to_string());
+        }
+    }
+
+    mod operation_names {
+        use opentelemetry::KeyValue;
+        use opentelemetry::trace::{
+            Span as _, SpanKind, Tracer as _, TracerProvider as _,
+        };
+
+        use crate::tracing::layers::datadog::datadog_provider;
+        use crate::tracing::test_support::healthy_agent;
+
+        fn contains(payload: &[u8], text: &str) -> bool {
+            payload
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        }
+
+        /// The operation names in the payload the agent receives for one span
+        /// of each kind.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn spans_are_named_after_the_kind_of_work() {
+            let (endpoint, payloads) = healthy_agent().await;
+            let (provider, _stats) = datadog_provider("orders", &endpoint);
+            let tracer = provider.tracer("test");
+            let http = || KeyValue::new("http.request.method", "GET");
+
+            let spans = [
+                (SpanKind::Server, vec![http()]),
+                (SpanKind::Client, vec![http()]),
+                (SpanKind::Server, vec![]),
+                (SpanKind::Client, vec![]),
+                (SpanKind::Internal, vec![]),
+            ];
+            for (kind, attributes) in spans {
+                tracer
+                    .span_builder("work")
+                    .with_kind(kind)
+                    .with_attributes(attributes)
+                    .start(&tracer)
+                    .end();
+            }
+            provider.shutdown().unwrap();
+
+            let payloads = payloads.lock().unwrap();
+            let payload = payloads.concat();
+            for operation in [
+                "http.server.request",
+                "http.client.request",
+                "server.request",
+                "client.request",
+                "internal",
+            ] {
+                assert!(contains(&payload, operation), "{operation}");
+            }
+            assert!(!contains(&payload, "telemetry-batteries"));
         }
     }
 }
