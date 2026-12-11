@@ -13,7 +13,7 @@ use opentelemetry_sdk::{
     error::OTelSdkResult,
     trace::{SdkTracerProvider, SpanData, SpanExporter},
 };
-use telemetry_batteries::tracing::middleware::TraceLayer;
+use telemetry_batteries::tracing::middleware::{RequestSpanFields, TraceLayer};
 use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
@@ -46,7 +46,10 @@ async fn axum_spans_use_the_matched_route_template() {
             Router::new()
                 .route("/users/{user_id}", get(StatusCode::NO_CONTENT)),
         )
-        .layer(TraceLayer::new_for_axum());
+        .layer(
+            TraceLayer::new_for_axum()
+                .with_span_fields(RequestSpanFields::new().url_path(true)),
+        );
 
     let cases = [
         ("/ready", Some("/ready"), StatusCode::NO_CONTENT),
