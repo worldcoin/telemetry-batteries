@@ -45,6 +45,10 @@ struct Exporting {
 #[derive(Debug, PartialEq, Eq)]
 enum Flush {
     Completed,
+    /// The flush ran, but the agent did not take every span.
+    Incomplete {
+        unexported_spans: u64,
+    },
     Failed {
         error: String,
         unexported_spans: u64,
@@ -101,7 +105,10 @@ impl Exporting {
         }
 
         match result.recv_timeout(timeout) {
-            Ok(Ok(())) => Flush::Completed,
+            Ok(Ok(())) => match stats.unexported() {
+                0 => Flush::Completed,
+                unexported_spans => Flush::Incomplete { unexported_spans },
+            },
             Ok(Err(error)) => Flush::Failed {
                 error: error.to_string(),
                 unexported_spans: stats.unexported(),
@@ -125,6 +132,10 @@ impl Drop for TracingShutdownHandle {
         let timeout_ms = exporting.timeout.as_millis() as u64;
         match exporting.flush() {
             Flush::Completed => {}
+            Flush::Incomplete { unexported_spans } => tracing::warn!(
+                unexported_spans,
+                "spans were not exported before shutdown"
+            ),
             Flush::Failed {
                 error,
                 unexported_spans,
@@ -313,6 +324,25 @@ mod shutdown_tests {
             }
         );
         assert!(started.elapsed() < PROMPT);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_an_unreachable_agent_did_not_take_are_reported() {
+        // Bound and released, so nothing listens on the port.
+        let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let exporting =
+            exporting_three_spans(&format!("http://127.0.0.1:{free_port}"));
+
+        assert_eq!(
+            exporting.flush(),
+            Flush::Incomplete {
+                unexported_spans: 3
+            }
+        );
     }
 
     /// On a current-thread runtime the export task shares the thread that is
