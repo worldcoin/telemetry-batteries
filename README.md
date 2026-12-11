@@ -25,9 +25,9 @@ delivered yet; they are lost if the process then exits. The flush needs a
 multi-threaded Tokio runtime: on a current-thread runtime the export task cannot
 run while the guard is being dropped.
 
-One case is not flushed: when more than 2048 spans are waiting at shutdown, the
-queue has no room for the shutdown request, and the waiting spans are reported
-as lost at once.
+One case is not flushed: when the span queue is full at shutdown (2048 spans
+waiting), it has no room for the shutdown request, and the waiting spans are
+reported as lost at once.
 
 A batch the agent does not accept is dropped. The first failure after a
 successful export is logged as a warning with its cause; while the outage lasts,
@@ -125,6 +125,21 @@ let config = TelemetryConfig::builder()
 A span that is not exported is skipped in the trace: its children attach to the
 nearest exported ancestor. A span given such a span as its explicit parent
 (`parent: &span`) starts a new trace instead.
+
+Trace context handed on from inside a span that is not exported (outgoing
+`reqwest` calls, `trace_to_headers`, `extract_span_ids`) is that of the exported
+span entered on the current thread. A spawned task whose own span is not
+exported has none: give it an `INFO` span, or carry the caller's span over with
+`.in_current_span()` while an exported span is the current one.
+
+Known limits, both from per-layer filtering in `tracing-subscriber`
+([tokio-rs/tracing#2519](https://github.com/tokio-rs/tracing/issues/2519)):
+
+- A `tracing::enabled!` or `log::log_enabled!` check written inside the field
+  expression of an event or span can make that event or span be judged by the
+  wrong filter.
+- With span-scoped directives in the log filter (`[span{field=value}]=level`), a
+  log line that directly follows such a check outside an event can be dropped.
 
 ### Datadog Operation Names
 
@@ -348,7 +363,7 @@ This integration propagates the current context but does not create client spans
 | `TelemetryPreset::None` | `RUST_LOG=off`, and `OTEL_TRACES_EXPORTER=none` where `DD_SERVICE` is set |
 | `TELEMETRY_STATSD_PREFIX`, `TELEMETRY_STATSD_FLUSH_INTERVAL_MS` | `StatsdConfig::builder().prefix(..)`, `.flush_interval(..)` |
 | `TELEMETRY_PROMETHEUS_MODE=push`, `TELEMETRY_PROMETHEUS_ENDPOINT`, `TELEMETRY_PROMETHEUS_INTERVAL` | `PrometheusConfig::builder().mode(..)`, `.endpoint(..)`, `.interval(..)` |
-| `TelemetryConfig::otlp_endpoint`, `TelemetryPreset::Otel` | removed; OTLP export was never implemented |
+| `TELEMETRY_OTLP_ENDPOINT`, `TelemetryConfig::otlp_endpoint`, `TelemetryPreset::Otel` | removed; OTLP export was never implemented |
 | `datadog_layer_with_log_filter(..)` | `datadog_layer_with_filters(..)`, which also takes the span filter |
 | `datadog_layer(..)` returning the layer and provider | returns a `Result` of them |
 | Config struct literals | builders (`TelemetryConfig::builder()`); the structs are `#[non_exhaustive]` |
@@ -359,6 +374,9 @@ Behaviour that changes without a code change:
 - `DEBUG` and `TRACE` spans are no longer exported. A request span made with
   `trace_span!` or `debug_span!` in a custom `with_make_span` needs `info_span!`,
   or a `span_filter` that admits its target.
+- A task spawned inside a `DEBUG` or `TRACE` span no longer propagates trace
+  context, because that span is not exported. Use an `INFO` span, or
+  `.in_current_span()` while an exported span is the current one.
 - Datadog operation names are no longer `telemetry_batteries`. Monitors and
   dashboards on `trace.telemetry_batteries.*` metrics need the new names, such
   as `trace.http.server.request.*`.
