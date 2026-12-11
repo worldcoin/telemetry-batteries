@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use eyre::WrapErr as _;
 use opentelemetry::trace::{SpanKind, TracerProvider};
 #[expect(
     deprecated,
@@ -39,16 +40,16 @@ pub fn datadog_layer<S>(
     service_name: &str,
     endpoint: &str,
     log_format: LogFormat,
-) -> (impl Layer<S>, SdkTracerProvider)
+) -> eyre::Result<(impl Layer<S>, SdkTracerProvider)>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let (provider, _stats) = datadog_provider(service_name, endpoint);
+    let (provider, _stats) = datadog_provider(service_name, endpoint)?;
     let otel_layer =
         tracing_opentelemetry::OpenTelemetryLayer::new(tracer(&provider));
     let format_layer = datadog_format_layer(log_format);
 
-    (format_layer.and_then(otel_layer), provider)
+    Ok((format_layer.and_then(otel_layer), provider))
 }
 
 /// Create a Datadog layer with separate filters for log output and exported spans.
@@ -62,11 +63,11 @@ pub fn datadog_layer_with_filters<S>(
     log_format: LogFormat,
     log_filter: &str,
     span_filter: Targets,
-) -> (impl Layer<S>, SdkTracerProvider)
+) -> eyre::Result<(impl Layer<S>, SdkTracerProvider)>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let (provider, _stats) = datadog_provider(service_name, endpoint);
+    let (provider, _stats) = datadog_provider(service_name, endpoint)?;
     let layer = filtered_layers(
         tracer(&provider),
         log_format,
@@ -75,7 +76,7 @@ where
         std::io::stdout,
     );
 
-    (layer, provider)
+    Ok((layer, provider))
 }
 
 pub(crate) fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
@@ -110,7 +111,7 @@ where
 pub(crate) fn datadog_provider(
     service_name: &str,
     endpoint: &str,
-) -> (SdkTracerProvider, Arc<SpanStats>) {
+) -> eyre::Result<(SdkTracerProvider, Arc<SpanStats>)> {
     // Small hack https://github.com/will-bank/datadog-tracing/blob/30cdfba8d00caa04f6ac8e304f76403a5eb97129/src/tracer.rs#L29
     // Until https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/7 is resolved
     // seems to prevent client reuse and avoid the errors in question
@@ -119,7 +120,7 @@ pub(crate) fn datadog_provider(
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
-        .expect("Could not init datadog http_client");
+        .wrap_err("building the Datadog agent HTTP client")?;
 
     // Build the exporter manually so we can use a tokio-based BatchSpanProcessor.
     // The default install_batch() spawns a thread without tokio runtime, which causes
@@ -131,7 +132,9 @@ pub(crate) fn datadog_provider(
         .with_api_version(ApiVersion::Version05)
         .with_name_mapping(operation_name)
         .build_exporter()
-        .expect("failed to build OpenTelemetry datadog exporter");
+        .wrap_err_with(|| {
+            format!("building the Datadog exporter for agent {endpoint}")
+        })?;
 
     // SAFETY(backpressure): The async-runtime BatchSpanProcessor uses a bounded
     // channel with try_send(). When max_queue_size is reached, new spans are
@@ -169,7 +172,7 @@ pub(crate) fn datadog_provider(
     // Set as global tracer provider
     opentelemetry::global::set_tracer_provider(provider.clone());
 
-    (provider, stats)
+    Ok((provider, stats))
 }
 
 /// The Datadog operation name: the kind of work a span is. The resource (the
@@ -646,7 +649,8 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn spans_are_named_after_the_kind_of_work() {
             let (endpoint, payloads) = healthy_agent().await;
-            let (provider, _stats) = datadog_provider("orders", &endpoint);
+            let (provider, _stats) =
+                datadog_provider("orders", &endpoint).unwrap();
             let tracer = provider.tracer("test");
             let http = || KeyValue::new("http.request.method", "GET");
 

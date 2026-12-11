@@ -2,6 +2,7 @@
 
 use crate::config::LogFormat;
 use crate::tracing::{TracingShutdownHandle, filtered_registry};
+use eyre::WrapErr as _;
 use tracing::Subscriber;
 use tracing_subscriber::{
     EnvFilter, Layer, filter::Targets, fmt, fmt::MakeWriter,
@@ -16,10 +17,12 @@ pub(crate) fn init(
     format: LogFormat,
     log_level: &str,
     filter: Option<Targets>,
-) -> TracingShutdownHandle {
-    subscriber(format, log_level, filter, std::io::stdout).init();
+) -> eyre::Result<TracingShutdownHandle> {
+    subscriber(format, log_level, filter, std::io::stdout)
+        .try_init()
+        .wrap_err("installing the global tracing subscriber")?;
 
-    TracingShutdownHandle::empty()
+    Ok(TracingShutdownHandle::empty())
 }
 
 fn subscriber<W>(

@@ -269,7 +269,8 @@ mod shutdown_tests {
 
     /// A provider exporting to `endpoint` with three ended spans buffered.
     fn exporting_three_spans(endpoint: &str) -> Exporting {
-        let (provider, stats) = datadog_provider("shutdown-test", endpoint);
+        let (provider, stats) =
+            datadog_provider("shutdown-test", endpoint).unwrap();
         let tracer = provider.tracer("test");
         for _ in 0..3 {
             tracer.start("work").end();
