@@ -159,10 +159,25 @@ impl Drop for TracingShutdownHandle {
 pub fn trace_to_headers(headers: &mut http::HeaderMap) {
     opentelemetry::global::get_text_map_propagator(|propagator| {
         propagator.inject_context(
-            &tracing::Span::current().context(),
+            &propagation_context(),
             &mut opentelemetry_http::HeaderInjector(headers),
         );
     });
+}
+
+/// The OpenTelemetry context to hand on from here.
+///
+/// The current tracing span carries it, unless the span filter kept that
+/// span out of the export. Then it is the context of the nearest exported
+/// ancestor, which the OpenTelemetry layer keeps as the thread's current
+/// context while that ancestor is entered.
+fn propagation_context() -> Context {
+    let context = tracing::Span::current().context();
+    if context.span().span_context().is_valid() {
+        context
+    } else {
+        Context::current()
+    }
 }
 
 /// Otel trace id of the currently active span, if any.
@@ -205,8 +220,7 @@ pub fn trace_from_ctx(ctx: SpanContext) {
 
 // Extracts the trace id and span id from the current span
 pub fn extract_span_ids() -> (TraceId, SpanId) {
-    let current_span = tracing::Span::current();
-    let current_context = current_span.context();
+    let current_context = propagation_context();
     let span_ref = current_context.span();
 
     let span_context = span_ref.span_context();

@@ -17,6 +17,7 @@ use serde::Serializer;
 use serde::ser::SerializeMap;
 use time::OffsetDateTime;
 use time::macros::format_description;
+use tracing::subscriber::Interest;
 use tracing::{Event, Subscriber};
 use tracing_serde::AsSerde;
 use tracing_subscriber::filter::Targets;
@@ -25,6 +26,7 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{
     FmtContext, FormatEvent, FormatFields, FormattedFields,
 };
+use tracing_subscriber::layer::Filter;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
@@ -101,12 +103,63 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
+    // A second instance of the log filter: `EnvFilter` cannot be cloned.
+    let interest = CallsiteInterest {
+        logs: EnvFilter::new(log_filter),
+        spans: span_filter.clone(),
+    };
     let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer)
         .with_filter(span_filter);
     let format_layer = format_layer_with_writer(log_format, writer)
         .with_filter(EnvFilter::new(log_filter));
 
-    format_layer.and_then(otel_layer)
+    format_layer.and_then(otel_layer).and_then(interest)
+}
+
+/// Decides once per callsite whether the log or the span filter could ever
+/// want it, in place of the callsite interest of the two per-layer filters.
+///
+/// A callsite neither wants is switched off for good, so a disabled `debug!`
+/// costs one cached check: its fields are not evaluated and its spans are not
+/// created.
+///
+/// Every other callsite consults the filters each time it is hit. Per-layer
+/// filters record their verdict in thread-local state when a callsite is
+/// checked and read it back when the event arrives. A check that no event
+/// follows (`tracing::enabled!`, `log::log_enabled!`) leaves its verdict
+/// behind, and a callsite whose interest is cached skips the check, so its
+/// next event would be judged by the stale verdict and could be dropped
+/// (https://github.com/tokio-rs/tracing/issues/2519). Checking every time
+/// overwrites the state first.
+struct CallsiteInterest {
+    logs: EnvFilter,
+    spans: Targets,
+}
+
+impl CallsiteInterest {
+    fn wanted<S>(&self, metadata: &'static tracing::Metadata<'static>) -> bool
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        !Filter::<S>::callsite_enabled(&self.logs, metadata).is_never()
+            || !Filter::<S>::callsite_enabled(&self.spans, metadata).is_never()
+    }
+}
+
+impl<S> Layer<S> for CallsiteInterest
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> Interest {
+        if self.wanted::<S>(metadata) {
+            Interest::sometimes()
+        } else {
+            Interest::never()
+        }
+    }
 }
 
 /// The batch processor spawns its export task on the current Tokio runtime
@@ -647,6 +700,58 @@ mod tests {
         }
 
         #[test]
+        fn trace_context_is_propagated_from_inside_a_dropped_span() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("debug", default_span_filter());
+
+            let headers = tracing::subscriber::with_default(subscriber, || {
+                let _handler = tracing::info_span!("handler").entered();
+                let _client =
+                    tracing::debug_span!(target: "rpc_client", "call")
+                        .entered();
+                let mut headers = http::HeaderMap::new();
+                opentelemetry::global::set_text_map_propagator(
+                    opentelemetry_sdk::propagation::TraceContextPropagator::new(
+                    ),
+                );
+                crate::tracing::trace_to_headers(&mut headers);
+                headers
+            });
+
+            let exported = telemetry.exported();
+            let handler =
+                exported.iter().find(|span| span.name == "handler").unwrap();
+            let context = &handler.span_context;
+            assert_eq!(
+                headers["traceparent"],
+                format!("00-{}-{}-01", context.trace_id(), context.span_id())
+            );
+        }
+
+        #[test]
+        fn a_span_with_a_dropped_explicit_parent_starts_a_new_trace() {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", default_span_filter());
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _handler = tracing::info_span!("handler").entered();
+                let transport =
+                    tracing::debug_span!(target: "rpc_client", "transport");
+                let _query =
+                    tracing::info_span!(parent: &transport, "query").entered();
+            });
+
+            let exported = telemetry.exported();
+            let span = |name: &str| {
+                exported.iter().find(|span| span.name == name).unwrap()
+            };
+            assert_ne!(
+                span("query").span_context.trace_id(),
+                span("handler").span_context.trace_id()
+            );
+        }
+
+        #[test]
         fn the_span_filter_can_export_a_targets_verbose_spans() {
             let span_filter =
                 default_span_filter().with_target("rpc_client", Level::DEBUG);
@@ -684,6 +789,27 @@ mod tests {
             assert_eq!(telemetry.exported_names(), ["handler", "query"]);
             let log = parse_log_line(&telemetry.logs.contents());
             assert_eq!(log["message"], "handled");
+        }
+
+        /// https://github.com/tokio-rs/tracing/issues/2519: with per-layer
+        /// filters, an `enabled!` or `log_enabled!` check that no event
+        /// follows left filter state behind, and the next event from an
+        /// already seen callsite was dropped.
+        #[test]
+        fn an_enabled_check_does_not_swallow_the_next_log_line() {
+            let (subscriber, telemetry) = Telemetry::subscriber(
+                "verbose_target=debug,info",
+                default_span_filter(),
+            );
+            let log_progress = || tracing::info!("progress");
+
+            tracing::subscriber::with_default(subscriber, || {
+                log_progress();
+                let _ = tracing::enabled!(target: "other_target", Level::DEBUG);
+                log_progress();
+            });
+
+            assert_eq!(telemetry.logs.contents().lines().count(), 2);
         }
 
         #[test]
