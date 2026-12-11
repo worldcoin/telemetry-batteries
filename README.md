@@ -4,7 +4,7 @@ Batteries-included telemetry for Rust applications. Configure tracing, metrics, 
 
 ## Quick Start
 
-```rust
+```rust,no_run
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     // Initialize from environment variables
@@ -19,10 +19,11 @@ async fn main() -> eyre::Result<()> {
 The guard must be kept alive for the duration of your application. When dropped, it gracefully shuts down the telemetry providers.
 
 Dropping the guard flushes buffered spans and waits for the agent at most
-`shutdown_timeout` (5 seconds by default, set through `TelemetryConfig`). Spans
-still unsent after that are dropped, with a warning that says how many. The
-flush needs a multi-threaded Tokio runtime: on a current-thread runtime the
-export task cannot run while the guard is being dropped.
+`shutdown_timeout` (5 seconds by default, set through `TelemetryConfig`). After
+that the guard stops waiting and logs a warning with the number of spans not
+delivered yet; they are lost if the process then exits. The flush needs a
+multi-threaded Tokio runtime: on a current-thread runtime the export task cannot
+run while the guard is being dropped.
 
 A batch the agent does not accept is dropped. The first failure after a
 successful export is logged as a warning with its cause; while the outage lasts,
@@ -189,7 +190,7 @@ container can reach it. The OpenTelemetry specification's default is `localhost`
 
 For more control, use the builder pattern:
 
-```rust
+```rust,no_run
 use telemetry_batteries::{
     TelemetryConfig, LogFormat,
     MetricsConfig, MetricsBackend, StatsdConfig,
@@ -339,7 +340,12 @@ This integration propagates the current context but does not create client spans
 | `TELEMETRY_STATSD_HOST`, `TELEMETRY_STATSD_PORT` | `DD_AGENT_HOST` and `DD_DOGSTATSD_PORT`, or `DD_DOGSTATSD_URL` |
 | `TELEMETRY_PROMETHEUS_LISTEN` | `OTEL_EXPORTER_PROMETHEUS_HOST`, `OTEL_EXPORTER_PROMETHEUS_PORT` (default port `9464`, was `9090`) |
 | `TelemetryPreset::Datadog` | `service_name` set |
-| `TelemetryPreset::None` | `RUST_LOG=off` |
+| `TelemetryPreset::None` | `RUST_LOG=off`, and `OTEL_TRACES_EXPORTER=none` where `DD_SERVICE` is set |
+| `TELEMETRY_STATSD_PREFIX`, `TELEMETRY_STATSD_FLUSH_INTERVAL_MS` | `StatsdConfig::builder().prefix(..)`, `.flush_interval(..)` |
+| `TELEMETRY_PROMETHEUS_MODE=push`, `TELEMETRY_PROMETHEUS_ENDPOINT`, `TELEMETRY_PROMETHEUS_INTERVAL` | `PrometheusConfig::builder().mode(..)`, `.endpoint(..)`, `.interval(..)` |
+| `TelemetryConfig::otlp_endpoint`, `TelemetryPreset::Otel` | removed; OTLP export was never implemented |
+| `datadog_layer_with_log_filter(..)` | `datadog_layer_with_filters(..)`, which also takes the span filter |
+| `datadog_layer(..)` returning the layer and provider | returns a `Result` of them |
 | Config struct literals | builders (`TelemetryConfig::builder()`); the structs are `#[non_exhaustive]` |
 | `metrics` 0.24 | `metrics` 0.25, or `telemetry_batteries::reexports::metrics` |
 
@@ -365,8 +371,6 @@ Behaviour that changes without a code change:
 | `metrics-prometheus` | Yes | Prometheus metrics exporter |
 | `metrics-statsd` | Yes | StatsD metrics exporter |
 | `reqwest-middleware` | No | Automatic outgoing trace-context propagation for `reqwest-middleware` clients |
-| `rustls` | Yes | TLS via rustls |
-| `native-tls` | No | TLS via native-tls |
 
 ## Examples
 
