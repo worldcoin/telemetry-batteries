@@ -317,10 +317,10 @@ impl TelemetryConfig {
     /// | Variable | Values | Default |
     /// |----------|--------|---------|
     /// | `DD_SERVICE` | string | enables Datadog when set |
-    /// | `DD_TRACE_AGENT_URL` | url | derived from `DD_AGENT_HOST` |
+    /// | `DD_TRACE_AGENT_URL` | `http://` url | derived from `DD_AGENT_HOST` |
     /// | `DD_AGENT_HOST` | hostname/IP | `localhost` |
     /// | `DD_TRACE_AGENT_PORT` | port | `8126` |
-    /// | `DD_TRACE_ENABLED` | true/false | `true` |
+    /// | `DD_TRACE_ENABLED` | true/false/1/0 | `true` |
     /// | `OTEL_TRACES_EXPORTER` | none | - |
     /// | `RUST_LOG` | EnvFilter syntax | `info` |
     /// | `LOG_FORMAT` | pretty/json/compact/datadog_json | (from backend) |
@@ -355,29 +355,18 @@ impl TelemetryConfig {
                     "unsupported OTEL_TRACES_EXPORTER: only 'none' is supported, got '{value}'"
                 ));
             }
-            None => get("DD_TRACE_ENABLED")
+            None => non_empty(get("DD_TRACE_ENABLED"))
                 .map(|value| parse_bool("DD_TRACE_ENABLED", &value))
                 .transpose()?
                 .unwrap_or(true),
         };
 
-        let log_format = get("LOG_FORMAT")
+        let log_format = non_empty(get("LOG_FORMAT"))
             .map(|s| LogFormat::from_str(&s))
             .transpose()?;
 
-        let datadog_endpoint = match non_empty(get("DD_TRACE_AGENT_URL")) {
-            Some(url) => Some(parse_trace_agent_url(url)?),
-            None => match non_empty(get("DD_AGENT_HOST")) {
-                Some(host) => {
-                    let port = non_empty(get("DD_TRACE_AGENT_PORT"))
-                        .map(|value| parse_port("DD_TRACE_AGENT_PORT", &value))
-                        .transpose()?
-                        .unwrap_or(8126);
-                    Some(format!("http://{host}:{port}"))
-                }
-                None => None,
-            },
-        };
+        let exporting = service_name.is_some() && tracing_enabled;
+        let datadog_endpoint = trace_agent_endpoint(&get, exporting)?;
         // --- Metrics configuration ---
         let backend = non_empty(get("OTEL_METRICS_EXPORTER"))
             .map(|value| MetricsBackend::from_otel_exporter(&value))
@@ -486,14 +475,43 @@ fn parse_prometheus_host(host: &str) -> eyre::Result<IpAddr> {
     })
 }
 
-/// The exporter posts over HTTP, so a Unix socket URL would fail on every export.
-fn parse_trace_agent_url(value: String) -> eyre::Result<String> {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        Ok(value)
+/// Where spans are sent, or `None` for the default agent address.
+///
+/// The exporter posts over plain HTTP. A `DD_TRACE_AGENT_URL` it cannot use
+/// (a Unix socket, as the Datadog admission controller injects in socket
+/// mode, or HTTPS) gives way to `DD_AGENT_HOST`. With no host to fall back to
+/// it is an error, but only when spans would be exported at all.
+fn trace_agent_endpoint(
+    get: impl Fn(&str) -> Option<String>,
+    exporting: bool,
+) -> eyre::Result<Option<String>> {
+    let host = non_empty(get("DD_AGENT_HOST"));
+    let port = non_empty(get("DD_TRACE_AGENT_PORT"))
+        .map(|value| parse_port("DD_TRACE_AGENT_PORT", &value))
+        .transpose()?;
+    let from_host = (host.is_some() || port.is_some()).then(|| {
+        let host = host.as_deref().unwrap_or("localhost");
+        format!("http://{}:{}", url_host(host), port.unwrap_or(8126))
+    });
+
+    match non_empty(get("DD_TRACE_AGENT_URL")) {
+        Some(url) if url.starts_with("http://") => Ok(Some(url)),
+        Some(_) if from_host.is_some() || !exporting => Ok(from_host),
+        // The value is not echoed: an agent URL can carry credentials.
+        Some(_) => Err(eyre!(
+            "unsupported DD_TRACE_AGENT_URL: only http://host[:port] is supported; \
+             set DD_AGENT_HOST to reach the agent over HTTP"
+        )),
+        None => Ok(from_host),
+    }
+}
+
+/// A host as it appears in a URL: IPv6 literals in brackets.
+fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
     } else {
-        Err(eyre!(
-            "unsupported DD_TRACE_AGENT_URL: expected http://host[:port], got '{value}'"
-        ))
+        host.to_owned()
     }
 }
 
@@ -507,16 +525,29 @@ fn parse_dogstatsd_url(value: &str) -> eyre::Result<(String, u16)> {
         eyre!("invalid DD_DOGSTATSD_URL: expected udp://host[:port], got '{value}'")
     })?;
 
-    Ok((
-        authority.host().to_owned(),
-        authority.port_u16().unwrap_or(8125),
-    ))
+    // `Authority::port` is `None` for an out-of-range port as well as for a
+    // missing one, so read the text after the host instead.
+    let port = authority.as_str()[authority.host().len()..]
+        .strip_prefix(':')
+        .map(|port| parse_port("DD_DOGSTATSD_URL port", port))
+        .transpose()?
+        .unwrap_or(8125);
+
+    // Without the brackets of an IPv6 literal, which a socket address
+    // lookup does not accept.
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+
+    Ok((host, port))
 }
 
 fn parse_bool(name: &str, value: &str) -> eyre::Result<bool> {
     match value.to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
         _ => Err(eyre!(
             "invalid {name}: expected 'true' or 'false', got '{value}'"
         )),
@@ -756,17 +787,123 @@ mod tests {
         );
     }
 
+    const AGENT_SOCKET: &str = "unix:///var/run/datadog/apm.socket";
+
     #[test]
     fn rejects_a_trace_agent_url_the_exporter_cannot_post_to() {
-        let error = config(&[(
-            "DD_TRACE_AGENT_URL",
-            "unix:///var/run/datadog/apm.socket",
-        )])
+        for url in [AGENT_SOCKET, "https://agent:8126"] {
+            let error = config(&[
+                ("DD_SERVICE", "accounts-api"),
+                ("DD_TRACE_AGENT_URL", url),
+            ])
+            .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "unsupported DD_TRACE_AGENT_URL: only http://host[:port] is supported; \
+                 set DD_AGENT_HOST to reach the agent over HTTP"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unusable_trace_agent_url_gives_way_to_the_agent_host() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", AGENT_SOCKET),
+            ("DD_AGENT_HOST", "10.20.30.40"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://10.20.30.40:8126")
+        );
+    }
+
+    #[test]
+    fn an_unusable_trace_agent_url_is_ignored_when_spans_are_not_exported() {
+        for entries in [
+            vec![("DD_TRACE_AGENT_URL", AGENT_SOCKET)],
+            vec![
+                ("DD_SERVICE", "accounts-api"),
+                ("OTEL_TRACES_EXPORTER", "none"),
+                ("DD_TRACE_AGENT_URL", AGENT_SOCKET),
+            ],
+        ] {
+            assert_eq!(config(&entries).unwrap().datadog_endpoint, None);
+        }
+    }
+
+    #[test]
+    fn the_trace_agent_port_alone_applies_to_the_default_host() {
+        let config = config(&[("DD_TRACE_AGENT_PORT", "9126")]).unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://localhost:9126")
+        );
+    }
+
+    #[test]
+    fn an_ipv6_agent_host_is_bracketed_in_the_endpoint() {
+        let config = config(&[("DD_AGENT_HOST", "fd00::1")]).unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://[fd00::1]:8126")
+        );
+    }
+
+    #[test]
+    fn a_dogstatsd_url_with_an_ipv6_host_yields_the_bare_address() {
+        let config = config(&[
+            ("OTEL_METRICS_EXPORTER", "statsd"),
+            ("DD_DOGSTATSD_URL", "udp://[fd00::1]:18125"),
+        ])
+        .unwrap();
+
+        assert_eq!(config.metrics.statsd.host, "fd00::1");
+        assert_eq!(config.metrics.statsd.port, 18125);
+    }
+
+    #[test]
+    fn empty_datadog_and_log_settings_are_treated_as_unset() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_ENABLED", ""),
+            ("LOG_FORMAT", ""),
+        ])
+        .unwrap();
+
+        assert!(config.tracing_enabled);
+        assert_eq!(config.log_format, None);
+    }
+
+    #[test]
+    fn datadog_trace_flag_accepts_zero_and_one() {
+        for (value, enabled) in [("0", false), ("1", true)] {
+            let config = config(&[
+                ("DD_SERVICE", "accounts-api"),
+                ("DD_TRACE_ENABLED", value),
+            ])
+            .unwrap();
+
+            assert_eq!(config.tracing_enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn rejects_a_dogstatsd_url_with_an_invalid_port() {
+        let error = config(&[
+            ("OTEL_METRICS_EXPORTER", "statsd"),
+            ("DD_DOGSTATSD_URL", "udp://agent:70000"),
+        ])
         .unwrap_err();
 
         assert_eq!(
             error.to_string(),
-            "unsupported DD_TRACE_AGENT_URL: expected http://host[:port], got 'unix:///var/run/datadog/apm.socket'"
+            "invalid DD_DOGSTATSD_URL port: expected u16, got '70000'"
         );
     }
 

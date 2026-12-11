@@ -1,7 +1,7 @@
 //! Tower middleware for distributed trace propagation.
 //!
 //! Provides a [`TraceLayer`] that automatically extracts trace context from
-//! incoming request headers and injects it into outgoing response headers.
+//! incoming request headers and runs the request inside a span.
 //!
 //! This module also exposes a set of small helpers that match the conventions
 //! used by `will-bank/datadog-tracing`:
@@ -123,7 +123,6 @@ fn default_make_span(request: &http::Request<()>) -> Span {
 /// 1. Create a request span (customizable via [`with_make_span`](Self::with_make_span))
 /// 2. Extract trace context from incoming request headers (e.g., `traceparent`)
 /// 3. Run the inner service within the span
-/// 4. Inject trace context into outgoing response headers
 ///
 /// Framework integrations can provide a route extractor via
 /// [`with_route_extractor`](Self::with_route_extractor). For Axum, enable the
