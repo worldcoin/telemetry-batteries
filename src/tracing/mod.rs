@@ -1,4 +1,5 @@
 pub(crate) mod datadog;
+pub(crate) mod export;
 pub(crate) mod id_generator;
 pub mod layers;
 pub mod middleware;
@@ -10,6 +11,11 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId};
 pub(crate) use opentelemetry_sdk::trace::SdkTracerProvider;
 
 use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
+use export::SpanStats;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub use tracing_subscriber::Registry;
 use tracing_subscriber::filter::Targets;
@@ -26,27 +32,112 @@ pub(crate) fn filtered_registry(
 /// Handle that shuts down the tracing provider when dropped.
 #[must_use]
 pub(crate) struct TracingShutdownHandle {
-    provider: Option<SdkTracerProvider>,
+    exporting: Option<Exporting>,
+}
+
+struct Exporting {
+    provider: SdkTracerProvider,
+    stats: Arc<SpanStats>,
+    timeout: Duration,
+}
+
+/// How flushing the remaining spans at shutdown ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Flush {
+    Completed,
+    Failed {
+        error: String,
+        unexported_spans: u64,
+    },
+    TimedOut {
+        unexported_spans: u64,
+    },
 }
 
 impl TracingShutdownHandle {
-    pub fn new(provider: SdkTracerProvider) -> Self {
+    pub fn new(
+        provider: SdkTracerProvider,
+        stats: Arc<SpanStats>,
+        timeout: Duration,
+    ) -> Self {
         Self {
-            provider: Some(provider),
+            exporting: Some(Exporting {
+                provider,
+                stats,
+                timeout,
+            }),
         }
     }
 
     pub fn empty() -> Self {
-        Self { provider: None }
+        Self { exporting: None }
+    }
+}
+
+impl Exporting {
+    /// Flushes buffered spans, waiting at most `timeout`.
+    ///
+    /// The provider's own shutdown has no deadline with the async batch
+    /// processor: it waits for every queued export, each of which can take as
+    /// long as the exporter's timeout. So it runs on a helper thread that is
+    /// left behind if it does not finish in time.
+    fn flush(self) -> Flush {
+        let Self {
+            provider,
+            stats,
+            timeout,
+        } = self;
+        let (done, result) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("telemetry-shutdown".to_owned())
+            .spawn(move || {
+                let _ = done.send(provider.shutdown());
+            });
+        if let Err(error) = spawned {
+            return Flush::Failed {
+                error: format!("spawning the shutdown thread: {error}"),
+                unexported_spans: stats.unexported(),
+            };
+        }
+
+        match result.recv_timeout(timeout) {
+            Ok(Ok(())) => Flush::Completed,
+            Ok(Err(error)) => Flush::Failed {
+                error: error.to_string(),
+                unexported_spans: stats.unexported(),
+            },
+            Err(RecvTimeoutError::Timeout) => Flush::TimedOut {
+                unexported_spans: stats.unexported(),
+            },
+            Err(RecvTimeoutError::Disconnected) => Flush::Failed {
+                error: "the shutdown thread panicked".to_owned(),
+                unexported_spans: stats.unexported(),
+            },
+        }
     }
 }
 
 impl Drop for TracingShutdownHandle {
     fn drop(&mut self) {
-        if let Some(provider) = self.provider.take()
-            && let Err(e) = provider.shutdown()
-        {
-            tracing::warn!("Failed to shutdown tracer provider: {e}");
+        let Some(exporting) = self.exporting.take() else {
+            return;
+        };
+        let timeout_ms = exporting.timeout.as_millis() as u64;
+        match exporting.flush() {
+            Flush::Completed => {}
+            Flush::Failed {
+                error,
+                unexported_spans,
+            } => tracing::warn!(
+                error,
+                unexported_spans,
+                "flushing spans at shutdown failed"
+            ),
+            Flush::TimedOut { unexported_spans } => tracing::warn!(
+                timeout_ms,
+                unexported_spans,
+                "flushing spans at shutdown timed out; unexported spans are dropped"
+            ),
         }
     }
 }
@@ -133,6 +224,114 @@ impl io::Write for WriteAdapter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use axum::{Router, routing::post};
+    use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
+    use tokio::net::TcpListener;
+
+    use super::layers::datadog::datadog_provider;
+    use super::{Exporting, Flush};
+
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    /// Far below the exporter's 30s request timeout.
+    const PROMPT: Duration = Duration::from_secs(3);
+
+    /// An agent that accepts connections and never answers.
+    async fn unresponsive_agent() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                open.push(connection);
+            }
+        });
+        endpoint
+    }
+
+    /// An agent that accepts trace payloads and counts them.
+    async fn healthy_agent() -> (String, Arc<AtomicUsize>) {
+        let payloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&payloads);
+        let app = Router::new().route(
+            "/v0.5/traces",
+            post(move || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (endpoint, payloads)
+    }
+
+    /// A provider exporting to `endpoint` with three ended spans buffered.
+    fn exporting_three_spans(endpoint: &str) -> Exporting {
+        let (provider, stats) = datadog_provider("shutdown-test", endpoint);
+        let tracer = provider.tracer("test");
+        for _ in 0..3 {
+            tracer.start("work").end();
+        }
+        Exporting {
+            provider,
+            stats,
+            timeout: TIMEOUT,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffered_spans_reach_a_healthy_agent() {
+        let (endpoint, payloads) = healthy_agent().await;
+        let exporting = exporting_three_spans(&endpoint);
+        let stats = Arc::clone(&exporting.stats);
+
+        assert_eq!(exporting.flush(), Flush::Completed);
+        assert_eq!(payloads.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.unexported(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unresponsive_agent_holds_shutdown_only_for_the_timeout() {
+        let endpoint = unresponsive_agent().await;
+        let exporting = exporting_three_spans(&endpoint);
+
+        let started = Instant::now();
+        let flush = exporting.flush();
+
+        assert_eq!(
+            flush,
+            Flush::TimedOut {
+                unexported_spans: 3
+            }
+        );
+        assert!(started.elapsed() < PROMPT);
+    }
+
+    /// On a current-thread runtime the export task shares the thread that is
+    /// waiting, so nothing is sent. The wait must still end.
+    #[tokio::test]
+    async fn a_current_thread_runtime_does_not_hang_shutdown() {
+        let (endpoint, _payloads) = healthy_agent().await;
+        let exporting = exporting_three_spans(&endpoint);
+
+        let started = Instant::now();
+        let flush = exporting.flush();
+
+        assert_eq!(
+            flush,
+            Flush::TimedOut {
+                unexported_spans: 3
+            }
+        );
+        assert!(started.elapsed() < PROMPT);
     }
 }
 
