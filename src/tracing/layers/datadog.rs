@@ -661,7 +661,10 @@ mod tests {
         use crate::tracing::layers::datadog::{
             CallsiteInterest, standard_layers,
         };
-        use crate::tracing::middleware::make_span_from_request;
+        use crate::tracing::middleware::{
+            RequestSpanFields, make_span_from_request,
+            make_span_from_request_with,
+        };
 
         struct Telemetry {
             logs: BufWriter,
@@ -920,6 +923,50 @@ mod tests {
             });
 
             assert_eq!(telemetry.exported_names(), ["GET"]);
+        }
+
+        /// Everything a request leaves behind: its log line and the
+        /// attributes of its exported span.
+        fn telemetry_of_a_request(
+            make_span: impl FnOnce(&http::Request<()>) -> tracing::Span,
+        ) -> String {
+            let (subscriber, telemetry) =
+                Telemetry::subscriber("info", default_span_filter());
+            let request =
+                http::Request::get("/orders/order-17?access_token=hunter2")
+                    .body(())
+                    .unwrap();
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _request = make_span(&request).entered();
+                tracing::info!("handling request");
+            });
+
+            let spans = telemetry.exported();
+            assert_eq!(spans.len(), 1);
+            format!("{}{:?}", telemetry.logs.contents(), spans[0].attributes)
+        }
+
+        #[test]
+        fn the_request_span_keeps_the_path_and_query_out_of_logs_and_spans() {
+            let telemetry = telemetry_of_a_request(make_span_from_request);
+
+            assert!(telemetry.contains("handling request"));
+            assert!(!telemetry.contains("hunter2"), "{telemetry}");
+            assert!(!telemetry.contains("order-17"), "{telemetry}");
+        }
+
+        #[test]
+        fn the_request_span_records_the_path_and_query_on_request() {
+            let fields =
+                RequestSpanFields::new().url_path(true).url_query(true);
+
+            let telemetry = telemetry_of_a_request(|request| {
+                make_span_from_request_with(request, fields)
+            });
+
+            assert_eq!(telemetry.matches("/orders/order-17").count(), 2);
+            assert_eq!(telemetry.matches("access_token=hunter2").count(), 2);
         }
 
         #[test]
