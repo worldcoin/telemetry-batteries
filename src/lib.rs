@@ -47,27 +47,38 @@ pub mod reexports {
 /// Returns a [`TelemetryGuard`] that must be kept alive for the duration of
 /// the application. When dropped, it gracefully shuts down the tracing provider.
 ///
+/// # Panics
+///
+/// Panics if telemetry cannot be initialized: see [`try_init`] for the
+/// reasons and for a version that returns them as an error.
+///
+/// # Example
+///
+/// ```ignore
+/// fn main() {
+///     let _guard = telemetry_batteries::init();
+///
+///     tracing::info!("Hello, telemetry!");
+/// }
+/// ```
+#[track_caller]
+pub fn init() -> TelemetryGuard {
+    try_init().unwrap_or_else(|error| initialization_failed(&error))
+}
+
+/// Initialize telemetry from environment variables, returning an error
+/// instead of panicking when that fails.
+///
 /// # Errors
 ///
 /// Returns an error if:
 /// - Configuration values are invalid
 /// - A requested feature is not compiled in
 /// - Backend initialization fails
-///
-/// # Example
-///
-/// ```ignore
-/// fn main() -> eyre::Result<()> {
-///     let _guard = telemetry_batteries::init()?;
-///
-///     tracing::info!("Hello, telemetry!");
-///
-///     Ok(())
-/// }
-/// ```
-pub fn init() -> eyre::Result<TelemetryGuard> {
+/// - A tracing subscriber is already installed in this process
+pub fn try_init() -> eyre::Result<TelemetryGuard> {
     let config = TelemetryConfig::from_env()?;
-    init_with_config(config)
+    try_init_with_config(config)
 }
 
 /// Initialize telemetry with the given configuration.
@@ -78,13 +89,34 @@ pub fn init() -> eyre::Result<TelemetryGuard> {
 /// Returns a [`TelemetryGuard`] that must be kept alive for the duration of
 /// the application. When dropped, it gracefully shuts down the tracing provider.
 ///
+/// # Panics
+///
+/// Panics if telemetry cannot be initialized: see [`try_init_with_config`]
+/// for the reasons and for a version that returns them as an error.
+#[track_caller]
+pub fn init_with_config(config: TelemetryConfig) -> TelemetryGuard {
+    try_init_with_config(config)
+        .unwrap_or_else(|error| initialization_failed(&error))
+}
+
+#[track_caller]
+fn initialization_failed(error: &eyre::Report) -> ! {
+    panic!("failed to initialize telemetry: {error:#}")
+}
+
+/// Initialize telemetry with the given configuration, returning an error
+/// instead of panicking when that fails.
+///
 /// # Errors
 ///
 /// Returns an error if:
 /// - A requested feature is not compiled in
 /// - Backend initialization fails
-/// - Telemetry was already initialized in this process
-pub fn init_with_config(
+/// - A tracing subscriber is already installed in this process
+///
+/// A failed initialization leaves the process as it was, so it can be tried
+/// again with another configuration.
+pub fn try_init_with_config(
     config: TelemetryConfig,
 ) -> eyre::Result<TelemetryGuard> {
     let log_format = config.effective_log_format();

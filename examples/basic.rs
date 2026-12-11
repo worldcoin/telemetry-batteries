@@ -28,7 +28,7 @@ use std::time::Duration;
 #[tokio::main]
 pub async fn main() -> eyre::Result<()> {
     // Initialize telemetry from environment variables
-    let _guard = telemetry_batteries::init()?;
+    let _guard = telemetry_batteries::init();
 
     tracing::info!("Hello from telemetry-batteries!");
 
