@@ -112,6 +112,14 @@ let config = TelemetryConfig::builder()
 A span that is not exported is skipped in the trace: its children attach to the
 nearest exported ancestor.
 
+### Datadog Operation Names
+
+A span's name is its Datadog resource. Its operation name comes from the span
+kind: `http.server.request` and `http.client.request` for HTTP spans,
+`server.request`, `client.request`, `producer`, `consumer`, and `internal` for
+the rest. Trace metrics are named after the operation, for example
+`trace.http.server.request.hits`.
+
 ### Silencing Targets
 
 `filter` is applied before `RUST_LOG` and `span_filter`. What it rejects reaches
