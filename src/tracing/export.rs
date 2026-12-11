@@ -28,7 +28,9 @@ impl SpanStats {
 
     /// Spans that ended and were not delivered, leaving out the first
     /// `failed_before` failures: those still queued, those that failed
-    /// since, and those dropped because the queue was full.
+    /// since, and those dropped because the queue was full. Queue drops are
+    /// counted over the whole life of the process, not only at shutdown,
+    /// because nothing else reports them.
     pub(crate) fn undelivered_since(&self, failed_before: u64) -> u64 {
         self.ended
             .load(Ordering::Relaxed)

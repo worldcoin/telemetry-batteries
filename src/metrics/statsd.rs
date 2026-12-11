@@ -117,7 +117,9 @@ impl Drop for StatsdHandle {
             }
         }
         // Metrics recorded just now, such as the counters of the final span
-        // export, are still on their way from the queue to the buffer.
+        // export, are still on their way from the queue to the buffer. Best
+        // effort: an empty queue means the worker has taken the last metric,
+        // not that it has written it to the buffer yet.
         let drained_by = Instant::now() + QUEUE_DRAIN_TIMEOUT;
         while self.sink.queued() > 0 && Instant::now() < drained_by {
             std::thread::sleep(Duration::from_millis(1));

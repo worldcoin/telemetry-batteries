@@ -20,6 +20,10 @@ async fn main() -> eyre::Result<()> {
 setting. `try_init()` returns the error instead, and leaves the process as it
 was, so another configuration can be tried.
 
+Initialize telemetry before, or instead of, any other `log` logger. With one
+already installed, initialization fails after the tracing subscriber is in
+place, and cannot be tried again.
+
 The guard must be kept alive for the duration of your application. When dropped, it gracefully shuts down the telemetry providers.
 
 Dropping the guard flushes buffered spans and waits for the agent at most
@@ -102,8 +106,9 @@ over `RUST_LOG`.
 Spans are posted to the agent over HTTP, or over HTTPS when the crate is built
 with the `rustls` or `native-tls` feature. A `DD_TRACE_AGENT_URL` that is a Unix
 socket (which the Datadog admission controller injects in socket mode), or HTTPS
-without one of those features, cannot be used: `DD_AGENT_HOST` is used instead
-when it is set, and otherwise startup fails if spans would be exported. On Kubernetes, expose the
+without one of those features, cannot be used: `DD_AGENT_HOST` and
+`DD_TRACE_AGENT_PORT` are used instead when either is set, and otherwise startup
+fails if spans would be exported. On Kubernetes, expose the
 agent's trace port on the node and pass the node IP as `DD_AGENT_HOST`.
 
 ### Exported Spans
@@ -206,7 +211,13 @@ are set: `service` from `DD_SERVICE`, `env` from `DD_ENV` and `version` from
 `DD_VERSION`. `DD_ENTITY_ID` (set it to the pod UID via `fieldRef: metadata.uid`)
 is sent as `dd.internal.entity_id`, which lets the agent attach pod tags to UDP
 metrics. Buffered metrics are flushed every 2 seconds and once more when the
-`TelemetryGuard` is dropped.
+`TelemetryGuard` is dropped. The final flush is best effort: a metric recorded
+in the last moments before the drop can be lost.
+
+StatsD is sent over UDP only. A `DD_DOGSTATSD_URL` that is a Unix socket (which
+the Datadog admission controller injects in socket mode) fails startup when
+StatsD is enabled, also when `DD_AGENT_HOST` is set. Unset it or override it
+with a `udp://` URL, and expose the agent's DogStatsD port on the node.
 
 The Prometheus listener binds all interfaces by default so a scraper outside the
 container can reach it. The OpenTelemetry specification's default is `localhost`.

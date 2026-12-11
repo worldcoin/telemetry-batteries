@@ -53,6 +53,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 rand = "0.10"
 
 [dev-dependencies]
+log = "0.4"
 anyhow = "1.0"
 axum = "0.8"
 metrics-util = { version = "0.21", features = ["debugging"] }
