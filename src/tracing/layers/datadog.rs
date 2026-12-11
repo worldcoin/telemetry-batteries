@@ -27,7 +27,9 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 use crate::config::LogFormat;
-use crate::tracing::export::{CountingExporter, EndedSpanCounter, SpanStats};
+use crate::tracing::export::{
+    AgentClient, EndedSpanCounter, ReportingExporter, SpanStats,
+};
 use crate::tracing::id_generator::ReducedIdGenerator;
 use crate::tracing::{
     WriteAdapter, opentelemetry_span_id, opentelemetry_trace_id,
@@ -123,7 +125,7 @@ pub(crate) fn datadog_provider(
     // The default install_batch() spawns a thread without tokio runtime, which causes
     // reqwest to panic when doing DNS resolution.
     let exporter = opentelemetry_datadog::new_pipeline()
-        .with_http_client(dd_http_client)
+        .with_http_client(AgentClient(dd_http_client))
         .with_agent_endpoint(endpoint)
         .with_service_name(service_name)
         .with_api_version(ApiVersion::Version05)
@@ -151,7 +153,7 @@ pub(crate) fn datadog_provider(
         .build();
 
     let stats = Arc::new(SpanStats::default());
-    let exporter = CountingExporter::new(exporter, Arc::clone(&stats));
+    let exporter = ReportingExporter::new(exporter, Arc::clone(&stats));
     let batch_processor = BatchSpanProcessor::builder(exporter, Tokio)
         .with_batch_config(batch_config)
         .build();
