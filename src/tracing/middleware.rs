@@ -10,6 +10,9 @@
 //!   `http::Request`, populating the standard OpenTelemetry `http.*`,
 //!   `url.*`, `network.*`, `server.*`, `user_agent.*` and Datadog
 //!   compatibility fields up-front.
+//! - [`make_span_from_request_with`] and [`RequestSpanFields`] — the same
+//!   span with the request path or query string, which are left out by
+//!   default.
 //! - [`update_span_from_response`] — record the response status code and
 //!   set `otel.status_code = ERROR` on 5xx responses.
 //! - [`update_span_from_error`] — record `otel.status_code = ERROR` and the
@@ -40,6 +43,51 @@ pub type MakeSpan = fn(&http::Request<()>) -> Span;
 /// Function type for extracting a low-cardinality route template.
 pub type RouteExtractor = for<'a> fn(&'a http::Extensions) -> Option<&'a str>;
 
+/// Request details that the request span records only when asked to.
+///
+/// The span's fields are copied onto every log line written inside the
+/// request and exported with the span. A path can carry identifiers and a
+/// query string can carry credentials, so both are left out by default.
+/// With an Axum router, `TraceLayer::new_for_axum` records the matched route
+/// template as `http.route` instead, which holds no request data.
+///
+/// ```
+/// use telemetry_batteries::tracing::middleware::{RequestSpanFields, TraceLayer};
+///
+/// let layer = TraceLayer::new()
+///     .with_span_fields(RequestSpanFields::new().url_path(true));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestSpanFields {
+    /// Record the request path as `url.path`.
+    pub url_path: bool,
+    /// Record the raw query string as `url.query`.
+    pub url_query: bool,
+}
+
+impl RequestSpanFields {
+    /// No optional fields.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the request path as `url.path`.
+    pub fn url_path(mut self, record: bool) -> Self {
+        self.url_path = record;
+        self
+    }
+
+    /// Record the raw query string as `url.query`.
+    ///
+    /// The query string is recorded as sent. Enable this only for services
+    /// whose query strings never carry tokens or personal data.
+    pub fn url_query(mut self, record: bool) -> Self {
+        self.url_query = record;
+        self
+    }
+}
+
 /// Build a richly-tagged server span for an HTTP request.
 ///
 /// The set of fields mirrors the conventions used by
@@ -47,13 +95,25 @@ pub type RouteExtractor = for<'a> fn(&'a http::Extensions) -> Option<&'a str>;
 /// `http.*`/`url.*`/`network.*`/`server.*`/`user_agent.*` attributes
 /// alongside Datadog-specific aliases (`http.status_code`, `span.type`).
 ///
+/// The request path and query string are not recorded; use
+/// [`make_span_from_request_with`] to include them.
+///
 /// Fields that are only known once the response is produced (status code,
 /// route, client address, trace/request ids, exception message) are declared
 /// as [`tracing::field::Empty`] so they can be populated later via
 /// [`update_span_from_response`] / [`update_span_from_error`].
 pub fn make_span_from_request<B>(req: &http::Request<B>) -> Span {
+    make_span_from_request_with(req, RequestSpanFields::default())
+}
+
+/// Build the span of [`make_span_from_request`], also recording the
+/// request details selected in `fields`.
+pub fn make_span_from_request_with<B>(
+    req: &http::Request<B>,
+    fields: RequestSpanFields,
+) -> Span {
     let http_method = req.method();
-    tracing::info_span!(
+    let span = tracing::info_span!(
         target: TRACING_TARGET,
         "HTTP request",
         http.request.method = %http_method,
@@ -65,8 +125,8 @@ pub fn make_span_from_request<B>(req: &http::Request<B>) -> Span {
         http.response.status_code = Empty,
         // Datadog alias kept alongside the OTel-native field.
         http.status_code = Empty,
-        url.path = req.uri().path(),
-        url.query = req.uri().query(),
+        url.path = Empty,
+        url.query = Empty,
         url.scheme = url_scheme(req.uri()),
         otel.name = %http_method,
         otel.kind = ?opentelemetry::trace::SpanKind::Server,
@@ -76,7 +136,16 @@ pub fn make_span_from_request<B>(req: &http::Request<B>) -> Span {
         exception.message = Empty,
         // Datadog-specific, non-standard OTel.
         "span.type" = "web",
-    )
+    );
+    if fields.url_path {
+        span.record("url.path", req.uri().path());
+    }
+    if fields.url_query
+        && let Some(query) = req.uri().query()
+    {
+        span.record("url.query", query);
+    }
+    span
 }
 
 /// Record the response status code on the span and mark 5xx responses as
@@ -113,14 +182,12 @@ pub fn update_span_from_response_or_error<B, E: Error>(
     }
 }
 
-fn default_make_span(request: &http::Request<()>) -> Span {
-    make_span_from_request(request)
-}
-
 /// Tower layer that propagates distributed trace context.
 ///
 /// When applied to a service, this layer will:
-/// 1. Create a request span (customizable via [`with_make_span`](Self::with_make_span))
+/// 1. Create a request span (customizable via
+///    [`with_span_fields`](Self::with_span_fields) or
+///    [`with_make_span`](Self::with_make_span))
 /// 2. Extract trace context from incoming request headers (e.g., `traceparent`)
 /// 3. Run the inner service within the span
 ///
@@ -155,7 +222,7 @@ fn default_make_span(request: &http::Request<()>) -> Span {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct TraceLayer {
-    make_span: MakeSpan,
+    span: RequestSpan,
     route_extractor: Option<RouteExtractor>,
 }
 
@@ -169,7 +236,7 @@ impl TraceLayer {
     /// Create a new `TraceLayer` with default settings.
     pub fn new() -> Self {
         Self {
-            make_span: default_make_span,
+            span: RequestSpan::Standard(RequestSpanFields::default()),
             route_extractor: None,
         }
     }
@@ -199,12 +266,23 @@ impl TraceLayer {
         Self::new().with_route_extractor(axum_route)
     }
 
+    /// Record optional request details, such as the path, on the standard
+    /// request span.
+    ///
+    /// This replaces a function set with
+    /// [`with_make_span`](Self::with_make_span).
+    pub fn with_span_fields(mut self, fields: RequestSpanFields) -> Self {
+        self.span = RequestSpan::Standard(fields);
+        self
+    }
+
     /// Set a custom function for creating the request span.
     ///
     /// The function receives a reference to the request (with an empty body type)
-    /// and should return a `Span`.
+    /// and should return a `Span`. It replaces the standard span, so fields
+    /// set with [`with_span_fields`](Self::with_span_fields) do not apply.
     pub fn with_make_span(mut self, make_span: MakeSpan) -> Self {
-        self.make_span = make_span;
+        self.span = RequestSpan::Custom(make_span);
         self
     }
 
@@ -223,6 +301,24 @@ impl TraceLayer {
     }
 }
 
+/// How a [`TraceLayer`] builds the span of a request.
+#[derive(Debug, Clone, Copy)]
+enum RequestSpan {
+    Standard(RequestSpanFields),
+    Custom(MakeSpan),
+}
+
+impl RequestSpan {
+    fn make(self, request: &http::Request<()>) -> Span {
+        match self {
+            Self::Standard(fields) => {
+                make_span_from_request_with(request, fields)
+            }
+            Self::Custom(make_span) => make_span(request),
+        }
+    }
+}
+
 #[cfg(feature = "axum")]
 fn axum_route(extensions: &http::Extensions) -> Option<&str> {
     extensions
@@ -236,7 +332,7 @@ impl<S> Layer<S> for TraceLayer {
     fn layer(&self, inner: S) -> Self::Service {
         TraceService {
             inner,
-            make_span: self.make_span,
+            span: self.span,
             route_extractor: self.route_extractor,
         }
     }
@@ -246,7 +342,7 @@ impl<S> Layer<S> for TraceLayer {
 #[derive(Debug, Clone)]
 pub struct TraceService<S> {
     inner: S,
-    make_span: MakeSpan,
+    span: RequestSpan,
     route_extractor: Option<RouteExtractor>,
 }
 
@@ -292,7 +388,7 @@ where
             .body(())
             .expect("request builder with () body cannot fail");
 
-        let span = (self.make_span)(&span_request);
+        let span = self.span.make(&span_request);
         if let Some(route) = self
             .route_extractor
             .and_then(|extractor| extractor(request.extensions()))

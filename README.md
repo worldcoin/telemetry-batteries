@@ -298,6 +298,18 @@ The middleware automatically:
 Use `TraceLayer::new()` for framework-neutral Tower services. A custom
 low-cardinality route template can be supplied with `with_route_extractor`.
 
+The request span's fields are copied onto every log line written inside the
+request, so it does not record the request path or query string: a path can
+carry identifiers and a query string can carry credentials. Record them where
+that is acceptable:
+
+```rust
+use telemetry_batteries::tracing::middleware::{RequestSpanFields, TraceLayer};
+
+let layer = TraceLayer::new()
+    .with_span_fields(RequestSpanFields::new().url_path(true).url_query(true));
+```
+
 A layer applies to the routes added before it. Add health probes after the
 layer to leave them untraced; they are polled every few seconds and would
 otherwise make up most of a quiet service's traces:
@@ -383,6 +395,9 @@ Behaviour that changes without a code change:
 - A task spawned inside a `DEBUG` or `TRACE` span no longer propagates trace
   context, because that span is not exported. Use an `INFO` span, or
   `.in_current_span()` while an exported span is the current one.
+- The request span no longer records `url.path` and `url.query`. Turn them on
+  with `TraceLayer::with_span_fields` where they hold nothing sensitive; with
+  Axum, `http.route` holds the matched route template.
 - Datadog operation names are no longer `telemetry_batteries`. Monitors and
   dashboards on `trace.telemetry_batteries.*` metrics need the new names, such
   as `trace.http.server.request.*`.
