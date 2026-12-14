@@ -24,6 +24,15 @@ still unsent after that are dropped, with a warning that says how many. The
 flush needs a multi-threaded Tokio runtime: on a current-thread runtime the
 export task cannot run while the guard is being dropped.
 
+A batch the agent does not accept is dropped. The first failure after a
+successful export is logged as a warning with its cause; while the outage lasts,
+failures are only counted. Two counters go to the configured metrics backend:
+
+| Metric | Meaning |
+|--------|---------|
+| `telemetry_batteries.spans.exported` | spans delivered to the agent |
+| `telemetry_batteries.spans.export_failed` | spans in batches the agent did not accept |
+
 `init()` also installs a global panic hook. Panics are logged with `tracing::error`
 and structured fields like `source`, `payload_type`, location, thread, and
 backtrace; normal panic unwind/abort behavior is unchanged.

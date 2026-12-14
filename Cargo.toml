@@ -12,13 +12,14 @@ default = ["metrics-prometheus", "metrics-statsd"]
 axum = ["dep:axum"]
 metrics-statsd = ["dep:metrics-exporter-statsd", "dep:cadence"]
 metrics-prometheus = ["dep:metrics-exporter-prometheus"]
-reqwest-middleware = ["dep:async-trait", "dep:reqwest-middleware"]
+reqwest-middleware = ["dep:reqwest-middleware"]
 
 [dependencies]
-async-trait = { version = "0.1", optional = true }
+async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["matched-path"], optional = true }
 backtrace = "0.3"
 bon = "3"
+bytes = "1"
 cadence = { version = "1", optional = true }
 chrono = "0.4"
 dirs = "5"
@@ -55,6 +56,7 @@ rand = "0.9"
 [dev-dependencies]
 anyhow = "1.0"
 axum = "0.8"
+metrics-util = { version = "0.21", features = ["debugging"] }
 opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 tokio = { version = "1", features = ["net", "time"] }
 
