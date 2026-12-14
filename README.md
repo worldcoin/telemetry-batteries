@@ -18,6 +18,12 @@ async fn main() -> eyre::Result<()> {
 
 The guard must be kept alive for the duration of your application. When dropped, it gracefully shuts down the telemetry providers.
 
+Dropping the guard flushes buffered spans and waits for the agent at most
+`shutdown_timeout` (5 seconds by default, set through `TelemetryConfig`). Spans
+still unsent after that are dropped, with a warning that says how many. The
+flush needs a multi-threaded Tokio runtime: on a current-thread runtime the
+export task cannot run while the guard is being dropped.
+
 `init()` also installs a global panic hook. Panics are logged with `tracing::error`
 and structured fields like `source`, `payload_type`, location, thread, and
 backtrace; normal panic unwind/abort behavior is unchanged.

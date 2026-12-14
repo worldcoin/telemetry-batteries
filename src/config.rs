@@ -230,10 +230,21 @@ pub struct TelemetryConfig {
     /// ```
     pub filter: Option<Targets>,
 
+    /// How long dropping the [`TelemetryGuard`](crate::TelemetryGuard) waits
+    /// for buffered spans to reach the agent. Spans still unsent after that
+    /// are dropped with a warning, so an unresponsive agent cannot hold up
+    /// process exit.
+    #[builder(default = DEFAULT_SHUTDOWN_TIMEOUT)]
+    pub shutdown_timeout: Duration,
+
     /// Metrics configuration.
     #[builder(default)]
     pub metrics: MetricsConfig,
 }
+
+/// A healthy agent takes the final batch in milliseconds; this leaves most of
+/// Kubernetes' 30s termination grace period to the application.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn default_span_filter() -> Targets {
     Targets::new().with_default(Level::INFO)
@@ -248,6 +259,7 @@ impl Default for TelemetryConfig {
             tracing_enabled: true,
             span_filter: default_span_filter(),
             filter: None,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             metrics: MetricsConfig::default(),
         }
     }
@@ -411,6 +423,7 @@ impl TelemetryConfig {
             tracing_enabled,
             span_filter: default_span_filter(),
             filter: None,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             metrics,
         })
     }

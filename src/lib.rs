@@ -103,6 +103,7 @@ pub fn init_with_config(
             &log_level,
             config.span_filter,
             config.filter,
+            config.shutdown_timeout,
         ),
         None => tracing::stdout::init(log_format, &log_level, config.filter),
     };
