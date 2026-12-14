@@ -36,6 +36,11 @@ jobs:
         run: cargo test --workspace
       - name: Test all features
         run: cargo test --workspace --all-features
+      # The default build has neither TLS feature and all features has both.
+      - name: Test with rustls only
+        run: cargo test --workspace --features rustls
+      - name: Test with native-tls only
+        run: cargo test --workspace --features native-tls
       - name: Check minimal Axum integration
         run: cargo check --lib --no-default-features --features axum
       - name: Lint
