@@ -105,6 +105,43 @@ async fn axum_spans_use_the_matched_route_template() {
     }
 }
 
+#[tokio::test]
+async fn routes_added_after_the_layer_are_not_traced() {
+    let exporter = TestExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("axum-route-test");
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let app = Router::new()
+        .route("/orders", get(StatusCode::NO_CONTENT))
+        .layer(TraceLayer::new_for_axum())
+        .route("/ready", get(StatusCode::NO_CONTENT));
+
+    async move {
+        for path in ["/ready", "/orders"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder().uri(path).body(Body::empty()).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    provider.force_flush().unwrap();
+
+    let spans = exporter.0.lock().unwrap();
+    let names: Vec<_> = spans.iter().map(|span| span.name.as_ref()).collect();
+    assert_eq!(names, ["GET /orders"]);
+}
+
 fn attribute(span: &SpanData, name: &str) -> Option<String> {
     span.attributes.iter().find_map(|attribute| {
         (attribute.key.as_str() == name)

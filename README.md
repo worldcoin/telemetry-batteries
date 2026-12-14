@@ -265,6 +265,19 @@ The middleware automatically:
 Use `TraceLayer::new()` for framework-neutral Tower services. A custom
 low-cardinality route template can be supplied with `with_route_extractor`.
 
+A layer applies to the routes added before it. Add health probes after the
+layer to leave them untraced; they are polled every few seconds and would
+otherwise make up most of a quiet service's traces:
+
+```rust,ignore
+let app = Router::new()
+    .route("/orders/{id}", get(order))
+    .layer(TraceLayer::new_for_axum())
+    // Added after the layer: no span.
+    .route("/health", get(health))
+    .route("/ready", get(ready));
+```
+
 Custom span creation:
 
 ```rust

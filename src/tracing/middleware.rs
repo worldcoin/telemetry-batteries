@@ -185,6 +185,16 @@ impl TraceLayer {
     /// Apply this with `Router::layer` or `Router::route_layer` after adding
     /// routes so Axum has populated `MatchedPath` before the layer runs.
     /// Unmatched requests keep a method-only name and no `http.route`.
+    ///
+    /// Routes added after the layer are not traced, which is the way to keep
+    /// health probes out of the traces:
+    ///
+    /// ```ignore
+    /// let app = Router::new()
+    ///     .route("/orders/{id}", get(order))
+    ///     .layer(TraceLayer::new_for_axum())
+    ///     .route("/health", get(health));
+    /// ```
     #[cfg(feature = "axum")]
     pub fn new_for_axum() -> Self {
         Self::new().with_route_extractor(axum_route)
