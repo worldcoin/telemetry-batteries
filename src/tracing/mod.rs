@@ -241,14 +241,13 @@ impl io::Write for WriteAdapter<'_> {
 #[cfg(test)]
 mod shutdown_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use axum::{Router, routing::post};
     use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
     use tokio::net::TcpListener;
 
     use super::layers::datadog::datadog_provider;
+    use super::test_support::healthy_agent;
     use super::{Exporting, Flush};
 
     const TIMEOUT: Duration = Duration::from_millis(300);
@@ -266,22 +265,6 @@ mod shutdown_tests {
             }
         });
         endpoint
-    }
-
-    /// An agent that accepts trace payloads and counts them.
-    async fn healthy_agent() -> (String, Arc<AtomicUsize>) {
-        let payloads = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&payloads);
-        let app = Router::new().route(
-            "/v0.5/traces",
-            post(move || async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        (endpoint, payloads)
     }
 
     /// A provider exporting to `endpoint` with three ended spans buffered.
@@ -305,7 +288,7 @@ mod shutdown_tests {
         let stats = Arc::clone(&exporting.stats);
 
         assert_eq!(exporting.flush(), Flush::Completed);
-        assert_eq!(payloads.load(Ordering::SeqCst), 1);
+        assert_eq!(payloads.lock().unwrap().len(), 1);
         assert_eq!(stats.unexported(), 0);
     }
 
@@ -370,7 +353,26 @@ pub(crate) mod test_support {
     use std::io;
     use std::sync::{Arc, Mutex};
 
+    use axum::{Router, body::Bytes, routing::post};
+    use tokio::net::TcpListener;
     use tracing_subscriber::fmt::MakeWriter;
+
+    /// An agent that accepts trace payloads and keeps them. Returns its
+    /// endpoint and the payloads received so far.
+    pub(crate) async fn healthy_agent() -> (String, Arc<Mutex<Vec<Bytes>>>) {
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&payloads);
+        let app = Router::new().route(
+            "/v0.5/traces",
+            post(move |payload: Bytes| async move {
+                received.lock().unwrap().push(payload);
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (endpoint, payloads)
+    }
 
     /// Collects log output in memory.
     #[derive(Clone)]
