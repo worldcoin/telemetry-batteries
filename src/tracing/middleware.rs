@@ -53,7 +53,7 @@ pub type RouteExtractor = for<'a> fn(&'a http::Extensions) -> Option<&'a str>;
 /// [`update_span_from_response`] / [`update_span_from_error`].
 pub fn make_span_from_request<B>(req: &http::Request<B>) -> Span {
     let http_method = req.method();
-    tracing::trace_span!(
+    tracing::info_span!(
         target: TRACING_TARGET,
         "HTTP request",
         http.request.method = %http_method,

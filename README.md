@@ -73,6 +73,30 @@ the Datadog integration.
 output. The standard OpenTelemetry setting takes precedence when both are set.
 Use `RUST_LOG=off` to disable logs.
 
+### Exported Spans
+
+Spans at `INFO` and above are exported; `DEBUG` and `TRACE` spans, which
+libraries use for their internals, are not. `RUST_LOG` does not affect this: it
+filters log output only. Change the selection with `span_filter`:
+
+```rust
+use telemetry_batteries::TelemetryConfig;
+use telemetry_batteries::reexports::tracing_subscriber::filter::Targets;
+use tracing::Level;
+
+let config = TelemetryConfig::builder()
+    .service_name("my-service".to_owned())
+    .span_filter(
+        Targets::new()
+            .with_default(Level::INFO)
+            .with_target("my_service", Level::DEBUG),
+    )
+    .build();
+```
+
+A span that is not exported is skipped in the trace: its children attach to the
+nearest exported ancestor.
+
 ### Metrics Configuration
 
 Metrics are configured independently:
