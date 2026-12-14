@@ -80,7 +80,7 @@ the Datadog integration.
 | Variable | Values | Default |
 |----------|--------|---------|
 | `DD_SERVICE` | string | enables Datadog when set |
-| `DD_TRACE_AGENT_URL` | `http://host[:port]` | derived from `DD_AGENT_HOST` |
+| `DD_TRACE_AGENT_URL` | `http://host[:port]`, or `https://` with a TLS feature | derived from `DD_AGENT_HOST` |
 | `DD_AGENT_HOST` | hostname or IP | `localhost` |
 | `DD_TRACE_AGENT_PORT` | port | `8126` |
 | `DD_TRACE_ENABLED` | `true`, `false`, `1`, `0` | `true` |
@@ -95,10 +95,11 @@ Use `RUST_LOG=off` to disable logs.
 `TelemetryConfig::log_filter` sets the log filter in code; it takes precedence
 over `RUST_LOG`.
 
-Spans are posted to the agent over plain HTTP. A `DD_TRACE_AGENT_URL` that is a
-Unix socket (which the Datadog admission controller injects in socket mode) or
-HTTPS cannot be used: `DD_AGENT_HOST` is used instead when it is set, and
-otherwise startup fails if spans would be exported. On Kubernetes, expose the
+Spans are posted to the agent over HTTP, or over HTTPS when the crate is built
+with the `rustls` or `native-tls` feature. A `DD_TRACE_AGENT_URL` that is a Unix
+socket (which the Datadog admission controller injects in socket mode), or HTTPS
+without one of those features, cannot be used: `DD_AGENT_HOST` is used instead
+when it is set, and otherwise startup fails if spans would be exported. On Kubernetes, expose the
 agent's trace port on the node and pass the node IP as `DD_AGENT_HOST`.
 
 ### Exported Spans
@@ -394,6 +395,8 @@ Behaviour that changes without a code change:
 | `metrics-prometheus` | Yes | Prometheus metrics exporter |
 | `metrics-statsd` | Yes | StatsD metrics exporter |
 | `reqwest-middleware` | No | Automatic outgoing trace-context propagation for `reqwest-middleware` clients |
+| `rustls` | No | HTTPS to the Datadog agent, with rustls |
+| `native-tls` | No | HTTPS to the Datadog agent, with the platform's TLS library (needs OpenSSL headers to build on Linux) |
 
 ## Examples
 
