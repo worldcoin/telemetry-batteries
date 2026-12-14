@@ -5,7 +5,9 @@ pr_labels = ["release"]
 
 [[package]]
 name = "telemetry-batteries"
-release = true
+# Held while the changes for 0.5.0 land one pull request at a time: with
+# `true`, the first merge to main would publish 0.5.0 on its own.
+release = false
 publish = true
 changelog_update = true
 changelog_path = "CHANGELOG.md"
