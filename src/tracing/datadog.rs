@@ -38,8 +38,6 @@ pub(crate) fn init(
     filter: Option<Targets>,
     shutdown_timeout: Duration,
 ) -> eyre::Result<TracingShutdownHandle> {
-    opentelemetry::global::set_text_map_propagator(DatadogPropagator::new());
-
     let endpoint = endpoint.unwrap_or(DEFAULT_DATADOG_AGENT_ENDPOINT);
 
     let (provider, stats) = datadog_provider(service_name, endpoint)?;
@@ -54,6 +52,11 @@ pub(crate) fn init(
         .with(dd_layer)
         .try_init()
         .wrap_err("installing the global tracing subscriber")?;
+
+    // Only now that this initialization has won: a failed one must leave the
+    // process's tracer provider and propagator as they were.
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    opentelemetry::global::set_text_map_propagator(DatadogPropagator::new());
 
     Ok(TracingShutdownHandle::new(
         provider,

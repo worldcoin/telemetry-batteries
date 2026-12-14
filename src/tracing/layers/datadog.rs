@@ -46,6 +46,7 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let (provider, _stats) = datadog_provider(service_name, endpoint)?;
+    opentelemetry::global::set_tracer_provider(provider.clone());
     let otel_layer =
         tracing_opentelemetry::OpenTelemetryLayer::new(tracer(&provider));
     let format_layer = datadog_format_layer(log_format);
@@ -69,6 +70,7 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let (provider, _stats) = datadog_provider(service_name, endpoint)?;
+    opentelemetry::global::set_tracer_provider(provider.clone());
     let layer = filtered_layers(
         tracer(&provider),
         log_format,
@@ -105,6 +107,16 @@ where
     format_layer.and_then(otel_layer)
 }
 
+/// The batch processor spawns its export task on the current Tokio runtime
+/// and panics without one.
+pub(crate) fn check_runtime() -> eyre::Result<()> {
+    eyre::ensure!(
+        tokio::runtime::Handle::try_current().is_ok(),
+        "exporting spans to Datadog needs a Tokio runtime; initialize telemetry inside one"
+    );
+    Ok(())
+}
+
 #[expect(
     deprecated,
     reason = "no OTel-native Datadog exporter replacement yet"
@@ -113,6 +125,8 @@ pub(crate) fn datadog_provider(
     service_name: &str,
     endpoint: &str,
 ) -> eyre::Result<(SdkTracerProvider, Arc<SpanStats>)> {
+    check_runtime()?;
+
     // Small hack https://github.com/will-bank/datadog-tracing/blob/30cdfba8d00caa04f6ac8e304f76403a5eb97129/src/tracer.rs#L29
     // Until https://github.com/open-telemetry/opentelemetry-rust-contrib/issues/7 is resolved
     // seems to prevent client reuse and avoid the errors in question
@@ -169,9 +183,6 @@ pub(crate) fn datadog_provider(
         .with_sampler(Sampler::AlwaysOn)
         .with_id_generator(ReducedIdGenerator)
         .build();
-
-    // Set as global tracer provider
-    opentelemetry::global::set_tracer_provider(provider.clone());
 
     Ok((provider, stats))
 }

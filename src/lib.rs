@@ -87,15 +87,27 @@ pub fn init() -> eyre::Result<TelemetryGuard> {
 pub fn init_with_config(
     config: TelemetryConfig,
 ) -> eyre::Result<TelemetryGuard> {
-    panic_hook::install();
-
     let log_format = config.effective_log_format();
     let log_level = config.effective_log_filter();
-
     let datadog_service = config
         .service_name
         .as_deref()
         .filter(|_| config.datadog_enabled() && config.tracing_enabled);
+
+    // Before anything global is installed, so a rejected configuration
+    // leaves the process free to initialize again.
+    check_metrics(&config.metrics)?;
+    if datadog_service.is_some() {
+        tracing::layers::datadog::check_runtime()?;
+    }
+
+    panic_hook::install();
+
+    // Metrics before the subscriber: their setup can fail on the outside
+    // world (a port in use, a host that does not resolve), and a failure
+    // after the subscriber is installed could not be retried.
+    let metrics_handle = init_metrics(&config.metrics)?;
+
     let tracing_handle = match datadog_service {
         Some(service_name) => tracing::datadog::init(
             config.datadog_endpoint.as_deref(),
@@ -109,10 +121,30 @@ pub fn init_with_config(
         None => tracing::stdout::init(log_format, &log_level, config.filter),
     }?;
 
-    // Initialize metrics based on backend
-    let metrics_handle = init_metrics(&config.metrics)?;
-
     Ok(TelemetryGuard::new(Some(tracing_handle), metrics_handle))
+}
+
+/// Rejects a metrics configuration that cannot work.
+fn check_metrics(config: &MetricsConfig) -> eyre::Result<()> {
+    match config.backend {
+        MetricsBackend::Prometheus => {
+            eyre::ensure!(
+                cfg!(feature = "metrics-prometheus"),
+                "metrics-prometheus feature not compiled in"
+            );
+            eyre::ensure!(
+                config.prometheus.mode != PrometheusMode::Push
+                    || config.prometheus.endpoint.is_some(),
+                "Prometheus push mode needs a push gateway endpoint"
+            );
+        }
+        MetricsBackend::Statsd => eyre::ensure!(
+            cfg!(feature = "metrics-statsd"),
+            "metrics-statsd feature not compiled in"
+        ),
+        MetricsBackend::None => {}
+    }
+    Ok(())
 }
 
 fn init_metrics(config: &MetricsConfig) -> eyre::Result<MetricsHandle> {
