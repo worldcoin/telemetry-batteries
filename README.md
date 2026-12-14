@@ -8,13 +8,17 @@ Batteries-included telemetry for Rust applications. Configure tracing, metrics, 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     // Initialize from environment variables
-    let _guard = telemetry_batteries::init()?;
+    let _guard = telemetry_batteries::init();
 
     tracing::info!("Hello, telemetry!");
 
     Ok(())
 }
 ```
+
+`init()` panics when telemetry cannot be set up, for example on an invalid
+setting. `try_init()` returns the error instead, and leaves the process as it
+was, so another configuration can be tried.
 
 The guard must be kept alive for the duration of your application. When dropped, it gracefully shuts down the telemetry providers.
 
@@ -49,7 +53,7 @@ use telemetry_batteries::TopLevelResultExt;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    let _guard = telemetry_batteries::init()?;
+    let _guard = telemetry_batteries::init();
     run().await.panic_on_top_level_error();
     Ok(())
 }
@@ -232,7 +236,7 @@ async fn main() -> eyre::Result<()> {
             .build())
         .build();
 
-    let _guard = telemetry_batteries::init_with_config(config)?;
+    let _guard = telemetry_batteries::init_with_config(config);
 
     tracing::info!("Configured programmatically!");
 
@@ -367,6 +371,7 @@ This integration propagates the current context but does not create client spans
 | `TELEMETRY_OTLP_ENDPOINT`, `TelemetryConfig::otlp_endpoint`, `TelemetryPreset::Otel` | removed; OTLP export was never implemented |
 | `datadog_layer_with_log_filter(..)` | `datadog_layer_with_filters(..)`, which also takes the span filter |
 | `datadog_layer(..)` returning the layer and provider | returns a `Result` of them |
+| `init()?`, `init_with_config(config)?` | `init()` and `init_with_config(config)` return the guard and panic on failure; `try_init()` and `try_init_with_config(config)` return a `Result` |
 | Config struct literals | builders (`TelemetryConfig::builder()`); the structs are `#[non_exhaustive]` |
 | `metrics` 0.24 | `metrics` 0.25, or `telemetry_batteries::reexports::metrics` |
 
@@ -385,7 +390,6 @@ Behaviour that changes without a code change:
   2 seconds; a `buffer_size` lowered to force flushing can go back to the
   default.
 - Dropping the guard waits at most 5 seconds for the agent.
-- A second `init` returns an error instead of panicking.
 
 ## Cargo Features
 

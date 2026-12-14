@@ -27,7 +27,7 @@ use telemetry_batteries::tracing::middleware::TraceLayer;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    let _guard = telemetry_batteries::init()?;
+    let _guard = telemetry_batteries::init();
 
     let app = Router::new()
         .route("/", get(root))

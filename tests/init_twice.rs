@@ -1,13 +1,13 @@
 //! Initializing twice is an error, not a panic. Its own process: the global
 //! subscriber can be installed only once.
 
-use telemetry_batteries::{TelemetryConfig, init_with_config};
+use telemetry_batteries::{TelemetryConfig, try_init_with_config};
 
 #[test]
 fn a_second_initialization_is_an_error() {
-    let _guard = init_with_config(TelemetryConfig::default()).unwrap();
+    let _guard = try_init_with_config(TelemetryConfig::default()).unwrap();
 
-    let error = init_with_config(TelemetryConfig::default())
+    let error = try_init_with_config(TelemetryConfig::default())
         .err()
         .expect("the second initialization fails");
 

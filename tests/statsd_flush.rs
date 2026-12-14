@@ -31,7 +31,7 @@ fn tagged_metrics_are_flushed_on_the_interval_and_on_shutdown() {
                 .build(),
         )
         .build();
-    let guard = telemetry_batteries::init_with_config(config).unwrap();
+    let guard = telemetry_batteries::init_with_config(config);
     let mut packet = [0; 1024];
 
     // Far below the 1 KiB buffer, so only the flush thread can send it.

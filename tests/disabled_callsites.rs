@@ -29,8 +29,7 @@ async fn a_filtered_out_event_does_not_evaluate_its_fields() {
             )
             .shutdown_timeout(Duration::from_millis(100))
             .build(),
-    )
-    .unwrap();
+    );
     let evaluated = AtomicUsize::new(0);
     let expensive = || evaluated.fetch_add(1, Ordering::Relaxed);
 

@@ -1,7 +1,7 @@
 //! A failed initialization leaves the process able to initialize again. Its
 //! own process: the global subscriber can be installed only once.
 
-use telemetry_batteries::{TelemetryConfig, init_with_config};
+use telemetry_batteries::{TelemetryConfig, try_init_with_config};
 
 #[test]
 fn a_rejected_configuration_does_not_block_a_later_initialization() {
@@ -9,7 +9,7 @@ fn a_rejected_configuration_does_not_block_a_later_initialization() {
     let exporting_without_a_runtime = TelemetryConfig::builder()
         .service_name("init-failure-test".to_owned())
         .build();
-    let error = init_with_config(exporting_without_a_runtime)
+    let error = try_init_with_config(exporting_without_a_runtime)
         .err()
         .expect("span export without a runtime is rejected");
     assert_eq!(
@@ -22,7 +22,8 @@ fn a_rejected_configuration_does_not_block_a_later_initialization() {
     #[cfg(not(feature = "metrics-prometheus"))]
     let working = TelemetryConfig::default();
 
-    let _guard = init_with_config(working).expect("initialization still works");
+    let _guard =
+        try_init_with_config(working).expect("initialization still works");
 }
 
 #[cfg(feature = "metrics-prometheus")]
@@ -31,7 +32,7 @@ mod prometheus {
 
     use telemetry_batteries::{
         MetricsBackend, MetricsConfig, PrometheusConfig, PrometheusMode,
-        TelemetryConfig, init_with_config,
+        TelemetryConfig, try_init_with_config,
     };
 
     fn with_prometheus(prometheus: PrometheusConfig) -> MetricsConfig {
@@ -59,7 +60,7 @@ mod prometheus {
                     .build(),
             ))
             .build();
-        let error = init_with_config(push_without_a_gateway)
+        let error = try_init_with_config(push_without_a_gateway)
             .err()
             .expect("push mode without an endpoint is rejected");
         assert_eq!(
@@ -75,7 +76,7 @@ mod prometheus {
                     .build(),
             ))
             .build();
-        let _error = init_with_config(listen_on_a_taken_port)
+        let _error = try_init_with_config(listen_on_a_taken_port)
             .err()
             .expect("a metrics listener on a taken port is rejected");
 
@@ -89,7 +90,9 @@ mod prometheus {
             .build();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime
-            .block_on(async { init_with_config(export_to_an_invalid_endpoint) })
+            .block_on(async {
+                try_init_with_config(export_to_an_invalid_endpoint)
+            })
             .err()
             .expect("an invalid agent endpoint is rejected");
         assert_eq!(error.to_string(), "building the Datadog exporter");
