@@ -30,7 +30,7 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 use crate::config::LogFormat;
 use crate::tracing::export::{
-    AgentClient, EndedSpanCounter, ReportingExporter, SpanStats,
+    AgentClient, CountingProcessor, Failures, ReportingExporter, SpanStats,
 };
 use crate::tracing::id_generator::ReducedIdGenerator;
 use crate::tracing::{
@@ -45,7 +45,8 @@ pub fn datadog_layer<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let (provider, _stats) = datadog_provider(service_name, endpoint)?;
+    let (provider, _stats) =
+        datadog_provider(service_name, endpoint, Failures::Propagate)?;
     opentelemetry::global::set_tracer_provider(provider.clone());
     let otel_layer =
         tracing_opentelemetry::OpenTelemetryLayer::new(tracer(&provider));
@@ -69,7 +70,8 @@ pub fn datadog_layer_with_filters<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let (provider, _stats) = datadog_provider(service_name, endpoint)?;
+    let (provider, _stats) =
+        datadog_provider(service_name, endpoint, Failures::Propagate)?;
     opentelemetry::global::set_tracer_provider(provider.clone());
     let layer = filtered_layers(
         tracer(&provider),
@@ -124,6 +126,7 @@ pub(crate) fn check_runtime() -> eyre::Result<()> {
 pub(crate) fn datadog_provider(
     service_name: &str,
     endpoint: &str,
+    failures: Failures,
 ) -> eyre::Result<(SdkTracerProvider, Arc<SpanStats>)> {
     check_runtime()?;
 
@@ -147,9 +150,8 @@ pub(crate) fn datadog_provider(
         .with_api_version(ApiVersion::Version05)
         .with_name_mapping(operation_name)
         .build_exporter()
-        .wrap_err_with(|| {
-            format!("building the Datadog exporter for agent {endpoint}")
-        })?;
+        // The endpoint is not named: an agent URL can carry credentials.
+        .wrap_err("building the Datadog exporter")?;
 
     // SAFETY(backpressure): The async-runtime BatchSpanProcessor uses a bounded
     // channel with try_send(). When max_queue_size is reached, new spans are
@@ -158,8 +160,10 @@ pub(crate) fn datadog_provider(
     //
     // The reqwest client has an explicit 30s timeout to prevent export futures
     // from hanging indefinitely when the Datadog agent is slow or unreachable.
-    // The BSP's max_export_timeout (also 30s) acts as a secondary guard via
-    // future::select cancellation.
+    // The BSP's max_export_timeout acts as a secondary guard via
+    // future::select cancellation. It is longer than the client's, so the
+    // client's timeout comes first and the failure is counted and reported;
+    // a cancelled export future reports nothing.
     //
     // Without these timeouts, a slow/unreachable DD agent causes the export
     // future to hang indefinitely, which can exhaust tokio worker threads
@@ -168,18 +172,21 @@ pub(crate) fn datadog_provider(
         .with_max_queue_size(2048)
         .with_max_export_batch_size(512)
         .with_scheduled_delay(Duration::from_secs(5))
-        .with_max_export_timeout(Duration::from_secs(30))
+        .with_max_export_timeout(Duration::from_secs(35))
         .build();
 
     let stats = Arc::new(SpanStats::default());
-    let exporter = ReportingExporter::new(exporter, Arc::clone(&stats));
+    let exporter =
+        ReportingExporter::new(exporter, Arc::clone(&stats), failures);
     let batch_processor = BatchSpanProcessor::builder(exporter, Tokio)
         .with_batch_config(batch_config)
         .build();
 
     let provider = SdkTracerProvider::builder()
-        .with_span_processor(EndedSpanCounter(Arc::clone(&stats)))
-        .with_span_processor(batch_processor)
+        .with_span_processor(CountingProcessor::new(
+            batch_processor,
+            Arc::clone(&stats),
+        ))
         .with_sampler(Sampler::AlwaysOn)
         .with_id_generator(ReducedIdGenerator)
         .build();
@@ -719,13 +726,19 @@ mod tests {
             Span as _, SpanKind, Tracer as _, TracerProvider as _,
         };
 
+        use crate::tracing::export::Failures;
         use crate::tracing::layers::datadog::datadog_provider;
         use crate::tracing::test_support::healthy_agent;
 
+        /// Whether the MessagePack payload holds `text` as a whole string:
+        /// a short string is its length byte followed by its bytes, so
+        /// `server.request` is not found inside `http.server.request`.
         fn contains(payload: &[u8], text: &str) -> bool {
+            let mut encoded = vec![0xa0 | text.len() as u8];
+            encoded.extend_from_slice(text.as_bytes());
             payload
-                .windows(text.len())
-                .any(|window| window == text.as_bytes())
+                .windows(encoded.len())
+                .any(|window| window == encoded)
         }
 
         /// The operation names in the payload the agent receives for one span
@@ -734,7 +747,8 @@ mod tests {
         async fn spans_are_named_after_the_kind_of_work() {
             let (endpoint, payloads) = healthy_agent().await;
             let (provider, _stats) =
-                datadog_provider("orders", &endpoint).unwrap();
+                datadog_provider("orders", &endpoint, Failures::Report)
+                    .unwrap();
             let tracer = provider.tracer("test");
             let http = || KeyValue::new("http.request.method", "GET");
 
@@ -743,6 +757,8 @@ mod tests {
                 (SpanKind::Client, vec![http()]),
                 (SpanKind::Server, vec![]),
                 (SpanKind::Client, vec![]),
+                (SpanKind::Producer, vec![]),
+                (SpanKind::Consumer, vec![]),
                 (SpanKind::Internal, vec![]),
             ];
             for (kind, attributes) in spans {
@@ -762,6 +778,8 @@ mod tests {
                 "http.client.request",
                 "server.request",
                 "client.request",
+                "producer",
+                "consumer",
                 "internal",
             ] {
                 assert!(contains(&payload, operation), "{operation}");

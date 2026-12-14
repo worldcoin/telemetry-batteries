@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use eyre::WrapErr as _;
 
+use crate::tracing::export::Failures;
 use crate::tracing::layers::datadog::{
     datadog_provider, filtered_layers, tracer,
 };
@@ -40,7 +41,8 @@ pub(crate) fn init(
 ) -> eyre::Result<TracingShutdownHandle> {
     let endpoint = endpoint.unwrap_or(DEFAULT_DATADOG_AGENT_ENDPOINT);
 
-    let (provider, stats) = datadog_provider(service_name, endpoint)?;
+    let (provider, stats) =
+        datadog_provider(service_name, endpoint, Failures::Report)?;
     let dd_layer = filtered_layers(
         tracer(&provider),
         log_format,

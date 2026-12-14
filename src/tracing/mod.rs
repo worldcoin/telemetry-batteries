@@ -91,6 +91,9 @@ impl Exporting {
             stats,
             timeout,
         } = self;
+        // Failures before this point were reported when they happened.
+        let failed_before = stats.failed();
+        let unexported = || stats.undelivered_since(failed_before);
         let (done, result) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("telemetry-shutdown".to_owned())
@@ -100,25 +103,25 @@ impl Exporting {
         if let Err(error) = spawned {
             return Flush::Failed {
                 error: format!("spawning the shutdown thread: {error}"),
-                unexported_spans: stats.unexported(),
+                unexported_spans: unexported(),
             };
         }
 
         match result.recv_timeout(timeout) {
-            Ok(Ok(())) => match stats.unexported() {
+            Ok(Ok(())) => match unexported() {
                 0 => Flush::Completed,
                 unexported_spans => Flush::Incomplete { unexported_spans },
             },
             Ok(Err(error)) => Flush::Failed {
                 error: error.to_string(),
-                unexported_spans: stats.unexported(),
+                unexported_spans: unexported(),
             },
             Err(RecvTimeoutError::Timeout) => Flush::TimedOut {
-                unexported_spans: stats.unexported(),
+                unexported_spans: unexported(),
             },
             Err(RecvTimeoutError::Disconnected) => Flush::Failed {
                 error: "the shutdown thread panicked".to_owned(),
-                unexported_spans: stats.unexported(),
+                unexported_spans: unexported(),
             },
         }
     }
@@ -246,8 +249,11 @@ mod shutdown_tests {
     use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
     use tokio::net::TcpListener;
 
+    use super::export::Failures;
     use super::layers::datadog::datadog_provider;
-    use super::test_support::healthy_agent;
+    use std::sync::atomic::Ordering;
+
+    use super::test_support::{healthy_agent, recovering_agent};
     use super::{Exporting, Flush};
 
     /// For tests where the flush cannot finish.
@@ -273,7 +279,8 @@ mod shutdown_tests {
     /// A provider exporting to `endpoint` with three ended spans buffered.
     fn exporting_three_spans(endpoint: &str, timeout: Duration) -> Exporting {
         let (provider, stats) =
-            datadog_provider("shutdown-test", endpoint).unwrap();
+            datadog_provider("shutdown-test", endpoint, Failures::Report)
+                .unwrap();
         let tracer = provider.tracer("test");
         for _ in 0..3 {
             tracer.start("work").end();
@@ -293,7 +300,7 @@ mod shutdown_tests {
 
         assert_eq!(exporting.flush(), Flush::Completed);
         assert_eq!(payloads.lock().unwrap().len(), 1);
-        assert_eq!(stats.unexported(), 0);
+        assert_eq!(stats.undelivered_since(0), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -334,6 +341,21 @@ mod shutdown_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_outage_that_ended_is_not_reported_again_at_shutdown() {
+        let (endpoint, agent_is_down) = recovering_agent().await;
+        let exporting = exporting_three_spans(&endpoint, AMPLE);
+        // The outage: these three spans are lost, and reported, here.
+        exporting.provider.force_flush().unwrap();
+        assert_eq!(exporting.stats.failed(), 3);
+
+        agent_is_down.store(false, Ordering::SeqCst);
+        let tracer = exporting.provider.tracer("test");
+        tracer.start("work").end();
+
+        assert_eq!(exporting.flush(), Flush::Completed);
+    }
+
     /// On a current-thread runtime the export task shares the thread that is
     /// waiting, so nothing is sent. The wait must still end.
     #[tokio::test]
@@ -359,6 +381,9 @@ pub(crate) mod test_support {
     use std::io;
     use std::sync::{Arc, Mutex};
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::http::StatusCode;
     use axum::{Router, body::Bytes, routing::post};
     use tokio::net::TcpListener;
     use tracing_subscriber::fmt::MakeWriter;
@@ -378,6 +403,27 @@ pub(crate) mod test_support {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         (endpoint, payloads)
+    }
+
+    /// An agent that refuses trace payloads until told it is back up.
+    /// Returns its endpoint and the flag that says it is down.
+    pub(crate) async fn recovering_agent() -> (String, Arc<AtomicBool>) {
+        let down = Arc::new(AtomicBool::new(true));
+        let is_down = Arc::clone(&down);
+        let app = Router::new().route(
+            "/v0.5/traces",
+            post(move || async move {
+                if is_down.load(Ordering::SeqCst) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (endpoint, down)
     }
 
     /// Collects log output in memory.
