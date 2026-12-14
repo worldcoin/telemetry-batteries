@@ -25,6 +25,10 @@ delivered yet; they are lost if the process then exits. The flush needs a
 multi-threaded Tokio runtime: on a current-thread runtime the export task cannot
 run while the guard is being dropped.
 
+One case is not flushed: when more than 2048 spans are waiting at shutdown, the
+queue has no room for the shutdown request, and the waiting spans are reported
+as lost at once.
+
 A batch the agent does not accept is dropped. The first failure after a
 successful export is logged as a warning with its cause; while the outage lasts,
 failures are only counted. Two counters go to the configured metrics backend:
@@ -119,7 +123,8 @@ let config = TelemetryConfig::builder()
 ```
 
 A span that is not exported is skipped in the trace: its children attach to the
-nearest exported ancestor.
+nearest exported ancestor. A span given such a span as its explicit parent
+(`parent: &span`) starts a new trace instead.
 
 ### Datadog Operation Names
 
@@ -231,7 +236,7 @@ DD_SERVICE=my-service cargo run
 # Datadog with pretty logs for debugging
 DD_SERVICE=my-service LOG_FORMAT=pretty cargo run
 
-# Datadog-formatted logs without distributed span export
+# JSON logs without distributed span export (no trace ids in the log lines)
 DD_SERVICE=my-service OTEL_TRACES_EXPORTER=none cargo run
 
 # With Prometheus metrics
