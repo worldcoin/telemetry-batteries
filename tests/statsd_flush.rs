@@ -6,7 +6,6 @@ use std::{net::UdpSocket, time::Duration};
 
 use telemetry_batteries::{
     MetricsBackend, MetricsConfig, StatsdConfig, TelemetryConfig,
-    TelemetryPreset,
 };
 
 #[test]
@@ -16,7 +15,6 @@ fn tagged_metrics_are_flushed_on_the_interval_and_on_shutdown() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let config = TelemetryConfig {
-        preset: TelemetryPreset::None,
         metrics: MetricsConfig {
             backend: MetricsBackend::Statsd,
             statsd: StatsdConfig {
