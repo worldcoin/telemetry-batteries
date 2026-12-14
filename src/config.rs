@@ -935,6 +935,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_trace_agent_url_gives_way_to_the_agent_port() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", AGENT_SOCKET),
+            ("DD_TRACE_AGENT_PORT", "9126"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://localhost:9126")
+        );
+    }
+
+    #[test]
     fn an_unusable_trace_agent_url_is_ignored_when_spans_are_not_exported() {
         for entries in [
             vec![("DD_TRACE_AGENT_URL", AGENT_SOCKET)],

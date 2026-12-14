@@ -63,7 +63,11 @@ pub mod reexports {
 /// ```
 #[track_caller]
 pub fn init() -> TelemetryGuard {
-    try_init().unwrap_or_else(|error| initialization_failed(&error))
+    // A `match`, because a closure would not pass the caller on to the panic.
+    match try_init() {
+        Ok(guard) => guard,
+        Err(error) => initialization_failed(&error),
+    }
 }
 
 /// Initialize telemetry from environment variables, returning an error
@@ -95,8 +99,11 @@ pub fn try_init() -> eyre::Result<TelemetryGuard> {
 /// for the reasons and for a version that returns them as an error.
 #[track_caller]
 pub fn init_with_config(config: TelemetryConfig) -> TelemetryGuard {
-    try_init_with_config(config)
-        .unwrap_or_else(|error| initialization_failed(&error))
+    // A `match`, because a closure would not pass the caller on to the panic.
+    match try_init_with_config(config) {
+        Ok(guard) => guard,
+        Err(error) => initialization_failed(&error),
+    }
 }
 
 #[track_caller]
@@ -114,8 +121,14 @@ fn initialization_failed(error: &eyre::Report) -> ! {
 /// - Backend initialization fails
 /// - A tracing subscriber is already installed in this process
 ///
+/// - A `log` logger is already installed in this process
+///
 /// A failed initialization leaves the process as it was, so it can be tried
-/// again with another configuration.
+/// again with another configuration. The one exception is a `log` logger
+/// installed before this call: the tracing subscriber is installed, the
+/// bridge that forwards `log` records to it is refused, and the error is
+/// returned with the subscriber in place. Initialize telemetry before, or
+/// instead of, any other logger.
 pub fn try_init_with_config(
     config: TelemetryConfig,
 ) -> eyre::Result<TelemetryGuard> {
