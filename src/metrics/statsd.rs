@@ -20,6 +20,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use cadence::{
@@ -115,9 +116,18 @@ impl Drop for StatsdHandle {
                 tracing::warn!("the StatsD flush thread panicked");
             }
         }
+        // Metrics recorded just now, such as the counters of the final span
+        // export, are still on their way from the queue to the buffer.
+        let drained_by = Instant::now() + QUEUE_DRAIN_TIMEOUT;
+        while self.sink.queued() > 0 && Instant::now() < drained_by {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         flush(&self.sink, false);
     }
 }
+
+/// How long the final flush waits for queued metrics to reach the buffer.
+const QUEUE_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Lets the recorder own a sink that [`StatsdHandle`] can still flush.
 struct SharedSink(Arc<QueuingMetricSink>);

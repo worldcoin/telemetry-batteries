@@ -96,32 +96,59 @@ pub fn init_with_config(
 
     // Before anything global is installed, so a rejected configuration
     // leaves the process free to initialize again.
+    eyre::ensure!(
+        !global_subscriber_is_installed(),
+        "a tracing subscriber is already installed"
+    );
     check_metrics(&config.metrics)?;
     if datadog_service.is_some() {
         tracing::layers::datadog::check_runtime()?;
     }
 
-    panic_hook::install();
-
-    // Metrics before the subscriber: their setup can fail on the outside
-    // world (a port in use, a host that does not resolve), and a failure
-    // after the subscriber is installed could not be retried.
+    // In order of what can fail on its input or on the outside world, and
+    // with the subscriber last: once it is installed, a failure could not be
+    // retried. The exporter claims nothing global until it is installed.
+    let exporter = datadog_service
+        .map(|service_name| {
+            tracing::datadog::Exporter::build(
+                config.datadog_endpoint.as_deref(),
+                service_name,
+                config.shutdown_timeout,
+            )
+        })
+        .transpose()?;
     let metrics_handle = init_metrics(&config.metrics)?;
-
-    let tracing_handle = match datadog_service {
-        Some(service_name) => tracing::datadog::init(
-            config.datadog_endpoint.as_deref(),
-            service_name,
+    let tracing_handle = match exporter {
+        Some(exporter) => exporter.install(
             log_format,
             &log_level,
             config.span_filter,
             config.filter,
-            config.shutdown_timeout,
         ),
         None => tracing::stdout::init(log_format, &log_level, config.filter),
     }?;
 
+    panic_hook::install();
+
     Ok(TelemetryGuard::new(Some(tracing_handle), metrics_handle))
+}
+
+/// Whether the process already has a global tracing subscriber.
+///
+/// Asked from a fresh thread: the calling thread may have a scoped default
+/// subscriber, which does not stand in the way of installing the global one.
+fn global_subscriber_is_installed() -> bool {
+    let installed = std::thread::Builder::new()
+        .name("telemetry-init".to_owned())
+        .spawn(|| {
+            ::tracing::dispatcher::get_default(|current| {
+                !current.is::<::tracing::subscriber::NoSubscriber>()
+            })
+        })
+        .map(|probe| probe.join());
+    // Without an answer, go on: installing the subscriber reports a conflict
+    // itself, only later.
+    matches!(installed, Ok(Ok(true)))
 }
 
 /// Rejects a metrics configuration that cannot work.

@@ -13,6 +13,6 @@ fn a_second_initialization_is_an_error() {
 
     assert_eq!(
         error.to_string(),
-        "installing the global tracing subscriber"
+        "a tracing subscriber is already installed"
     );
 }

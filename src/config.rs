@@ -485,6 +485,17 @@ fn trace_agent_endpoint(
     get: impl Fn(&str) -> Option<String>,
     exporting: bool,
 ) -> eyre::Result<Option<String>> {
+    let url = non_empty(get("DD_TRACE_AGENT_URL"));
+    if let Some(url) = url.as_deref().filter(|url| is_usable_agent_url(url)) {
+        return Ok(Some(url.to_owned()));
+    }
+    if !exporting {
+        // Nothing will use the endpoint, so nothing about it is an error.
+        return Ok(None);
+    }
+
+    // Read only now, so a stray value does not fail a deployment whose
+    // endpoint comes from the URL.
     let host = non_empty(get("DD_AGENT_HOST"));
     let port = non_empty(get("DD_TRACE_AGENT_PORT"))
         .map(|value| parse_port("DD_TRACE_AGENT_PORT", &value))
@@ -494,16 +505,21 @@ fn trace_agent_endpoint(
         format!("http://{}:{}", url_host(host), port.unwrap_or(8126))
     });
 
-    match non_empty(get("DD_TRACE_AGENT_URL")) {
-        Some(url) if url.starts_with("http://") => Ok(Some(url)),
-        Some(_) if from_host.is_some() || !exporting => Ok(from_host),
+    if url.is_some() && from_host.is_none() {
         // The value is not echoed: an agent URL can carry credentials.
-        Some(_) => Err(eyre!(
+        eyre::bail!(
             "unsupported DD_TRACE_AGENT_URL: only http://host[:port] is supported; \
              set DD_AGENT_HOST to reach the agent over HTTP"
-        )),
-        None => Ok(from_host),
+        );
     }
+    Ok(from_host)
+}
+
+/// Whether the exporter can post to `url`: plain HTTP to a named host,
+/// judged by the URL parser the exporter itself uses.
+fn is_usable_agent_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|url| url.scheme() == "http" && url.has_host())
 }
 
 /// A host as it appears in a URL: IPv6 literals in brackets.
@@ -549,7 +565,7 @@ fn parse_bool(name: &str, value: &str) -> eyre::Result<bool> {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         _ => Err(eyre!(
-            "invalid {name}: expected 'true' or 'false', got '{value}'"
+            "invalid {name}: expected 'true', 'false', '1' or '0', got '{value}'"
         )),
     }
 }
@@ -639,7 +655,7 @@ mod tests {
         let error = config(&[("DD_TRACE_ENABLED", "yes")]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "invalid DD_TRACE_ENABLED: expected 'true' or 'false', got 'yes'"
+            "invalid DD_TRACE_ENABLED: expected 'true', 'false', '1' or '0', got 'yes'"
         );
     }
 
@@ -807,6 +823,64 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_trace_agent_url_gives_way_to_the_agent_host() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", "http://["),
+            ("DD_AGENT_HOST", "10.20.30.40"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://10.20.30.40:8126")
+        );
+    }
+
+    #[test]
+    fn a_trace_agent_url_with_an_impossible_port_gives_way_to_the_agent_host() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", "http://agent:65536"),
+            ("DD_AGENT_HOST", "10.20.30.40"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://10.20.30.40:8126")
+        );
+    }
+
+    #[test]
+    fn no_agent_setting_is_an_error_when_spans_are_not_exported() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_ENABLED", "false"),
+            ("DD_TRACE_AGENT_URL", AGENT_SOCKET),
+            ("DD_TRACE_AGENT_PORT", "not-a-port"),
+        ])
+        .unwrap();
+
+        assert_eq!(config.datadog_endpoint, None);
+    }
+
+    #[test]
+    fn an_unused_agent_port_is_not_validated() {
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_URL", "http://agent:8126"),
+            ("DD_TRACE_AGENT_PORT", "not-a-port"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.datadog_endpoint.as_deref(),
+            Some("http://agent:8126")
+        );
+    }
+
+    #[test]
     fn an_unusable_trace_agent_url_gives_way_to_the_agent_host() {
         let config = config(&[
             ("DD_SERVICE", "accounts-api"),
@@ -837,7 +911,11 @@ mod tests {
 
     #[test]
     fn the_trace_agent_port_alone_applies_to_the_default_host() {
-        let config = config(&[("DD_TRACE_AGENT_PORT", "9126")]).unwrap();
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_TRACE_AGENT_PORT", "9126"),
+        ])
+        .unwrap();
 
         assert_eq!(
             config.datadog_endpoint.as_deref(),
@@ -847,7 +925,11 @@ mod tests {
 
     #[test]
     fn an_ipv6_agent_host_is_bracketed_in_the_endpoint() {
-        let config = config(&[("DD_AGENT_HOST", "fd00::1")]).unwrap();
+        let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
+            ("DD_AGENT_HOST", "fd00::1"),
+        ])
+        .unwrap();
 
         assert_eq!(
             config.datadog_endpoint.as_deref(),
@@ -938,6 +1020,7 @@ mod tests {
     #[test]
     fn discovers_the_datadog_agent_from_standard_environment_variables() {
         let config = config(&[
+            ("DD_SERVICE", "accounts-api"),
             ("DD_AGENT_HOST", "10.20.30.40"),
             ("DD_TRACE_AGENT_PORT", "18126"),
         ])
