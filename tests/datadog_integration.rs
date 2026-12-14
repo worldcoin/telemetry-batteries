@@ -27,11 +27,12 @@ struct TraceIds {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn datadog_integration() -> eyre::Result<()> {
-    let _guard = init_with_config(TelemetryConfig {
-        service_name: Some("datadog-integration-test".to_owned()),
-        log_format: Some(LogFormat::DatadogJson),
-        ..TelemetryConfig::default()
-    })?;
+    let _guard = init_with_config(
+        TelemetryConfig::builder()
+            .service_name("datadog-integration-test".to_owned())
+            .log_format(LogFormat::DatadogJson)
+            .build(),
+    )?;
 
     let app = Router::new()
         .route("/trace", get(trace_ids))

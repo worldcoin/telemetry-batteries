@@ -83,13 +83,14 @@ pub fn init() -> eyre::Result<TelemetryGuard> {
 /// Returns an error if:
 /// - A requested feature is not compiled in
 /// - Backend initialization fails
+/// - Telemetry was already initialized in this process
 pub fn init_with_config(
     config: TelemetryConfig,
 ) -> eyre::Result<TelemetryGuard> {
     panic_hook::install();
 
     let log_format = config.effective_log_format();
-    let log_level = TelemetryConfig::log_level_from_env();
+    let log_level = config.effective_log_filter();
 
     let datadog_service = config
         .service_name
@@ -106,7 +107,7 @@ pub fn init_with_config(
             config.shutdown_timeout,
         ),
         None => tracing::stdout::init(log_format, &log_level, config.filter),
-    };
+    }?;
 
     // Initialize metrics based on backend
     let metrics_handle = init_metrics(&config.metrics)?;

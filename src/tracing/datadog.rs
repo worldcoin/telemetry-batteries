@@ -3,6 +3,8 @@
 use crate::config::LogFormat;
 use std::time::Duration;
 
+use eyre::WrapErr as _;
+
 use crate::tracing::layers::datadog::{
     datadog_provider, filtered_layers, tracer,
 };
@@ -35,12 +37,12 @@ pub(crate) fn init(
     span_filter: Targets,
     filter: Option<Targets>,
     shutdown_timeout: Duration,
-) -> TracingShutdownHandle {
+) -> eyre::Result<TracingShutdownHandle> {
     opentelemetry::global::set_text_map_propagator(DatadogPropagator::new());
 
     let endpoint = endpoint.unwrap_or(DEFAULT_DATADOG_AGENT_ENDPOINT);
 
-    let (provider, stats) = datadog_provider(service_name, endpoint);
+    let (provider, stats) = datadog_provider(service_name, endpoint)?;
     let dd_layer = filtered_layers(
         tracer(&provider),
         log_format,
@@ -48,7 +50,14 @@ pub(crate) fn init(
         span_filter,
         std::io::stdout,
     );
-    filtered_registry(filter).with(dd_layer).init();
+    filtered_registry(filter)
+        .with(dd_layer)
+        .try_init()
+        .wrap_err("installing the global tracing subscriber")?;
 
-    TracingShutdownHandle::new(provider, stats, shutdown_timeout)
+    Ok(TracingShutdownHandle::new(
+        provider,
+        stats,
+        shutdown_timeout,
+    ))
 }

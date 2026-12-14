@@ -14,23 +14,23 @@ fn tagged_metrics_are_flushed_on_the_interval_and_on_shutdown() {
     agent
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let config = TelemetryConfig {
-        metrics: MetricsConfig {
-            backend: MetricsBackend::Statsd,
-            statsd: StatsdConfig {
-                host: "127.0.0.1".to_owned(),
-                port: agent.local_addr().unwrap().port(),
-                default_tags: vec![
-                    ("service".to_owned(), "svc".to_owned()),
-                    ("dd.internal.entity_id".to_owned(), "pod-uid".to_owned()),
-                ],
-                flush_interval: Duration::from_millis(100),
-                ..StatsdConfig::default()
-            },
-            ..MetricsConfig::default()
-        },
-        ..TelemetryConfig::default()
-    };
+    let statsd = StatsdConfig::builder()
+        .host("127.0.0.1".to_owned())
+        .port(agent.local_addr().unwrap().port())
+        .default_tags(vec![
+            ("service".to_owned(), "svc".to_owned()),
+            ("dd.internal.entity_id".to_owned(), "pod-uid".to_owned()),
+        ])
+        .flush_interval(Duration::from_millis(100))
+        .build();
+    let config = TelemetryConfig::builder()
+        .metrics(
+            MetricsConfig::builder()
+                .backend(MetricsBackend::Statsd)
+                .statsd(statsd)
+                .build(),
+        )
+        .build();
     let guard = telemetry_batteries::init_with_config(config).unwrap();
     let mut packet = [0; 1024];
 

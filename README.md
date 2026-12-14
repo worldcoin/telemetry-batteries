@@ -320,6 +320,36 @@ let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
 
 This integration propagates the current context but does not create client spans.
 
+## Migrating from 0.4
+
+| 0.4 | Now |
+|-----|-----|
+| `TELEMETRY_PRESET=datadog`, `TELEMETRY_SERVICE_NAME` | `DD_SERVICE` |
+| `TELEMETRY_DATADOG_ENDPOINT` | `DD_TRACE_AGENT_URL`, or `DD_AGENT_HOST` and `DD_TRACE_AGENT_PORT` |
+| `TELEMETRY_LOG_LEVEL` | `RUST_LOG` |
+| `TELEMETRY_LOG_FORMAT` | `LOG_FORMAT` |
+| `TELEMETRY_METRICS_BACKEND` | `OTEL_METRICS_EXPORTER` |
+| `TELEMETRY_STATSD_HOST`, `TELEMETRY_STATSD_PORT` | `DD_AGENT_HOST` and `DD_DOGSTATSD_PORT`, or `DD_DOGSTATSD_URL` |
+| `TELEMETRY_PROMETHEUS_LISTEN` | `OTEL_EXPORTER_PROMETHEUS_HOST`, `OTEL_EXPORTER_PROMETHEUS_PORT` (default port `9464`, was `9090`) |
+| `TelemetryPreset::Datadog` | `service_name` set |
+| `TelemetryPreset::None` | `RUST_LOG=off` |
+| Config struct literals | builders (`TelemetryConfig::builder()`); the structs are `#[non_exhaustive]` |
+| `metrics` 0.24 | `metrics` 0.25, or `telemetry_batteries::reexports::metrics` |
+
+Behaviour that changes without a code change:
+
+- `DEBUG` and `TRACE` spans are no longer exported. A request span made with
+  `trace_span!` or `debug_span!` in a custom `with_make_span` needs `info_span!`,
+  or a `span_filter` that admits its target.
+- Datadog operation names are no longer `telemetry_batteries`. Monitors and
+  dashboards on `trace.telemetry_batteries.*` metrics need the new names, such
+  as `trace.http.server.request.*`.
+- StatsD metrics carry `service`, `env` and `version` tags and are flushed every
+  2 seconds; a `buffer_size` lowered to force flushing can go back to the
+  default.
+- Dropping the guard waits at most 5 seconds for the agent.
+- A second `init` returns an error instead of panicking.
+
 ## Cargo Features
 
 | Feature | Default | Description |

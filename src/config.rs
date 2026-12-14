@@ -76,6 +76,7 @@ pub enum PrometheusMode {
 
 /// Prometheus-specific configuration.
 #[derive(Debug, Clone, Builder)]
+#[non_exhaustive]
 pub struct PrometheusConfig {
     /// Export mode (http listener or push gateway).
     #[builder(default)]
@@ -114,6 +115,7 @@ const DEFAULT_PROMETHEUS_PORT: u16 = 9464;
 
 /// StatsD-specific configuration.
 #[derive(Debug, Clone, Builder)]
+#[non_exhaustive]
 pub struct StatsdConfig {
     /// StatsD server host.
     #[builder(default = "localhost".to_owned())]
@@ -162,6 +164,7 @@ impl Default for StatsdConfig {
 
 /// Metrics configuration.
 #[derive(Debug, Clone, Builder, Default)]
+#[non_exhaustive]
 pub struct MetricsConfig {
     /// Metrics backend to use.
     #[builder(default)]
@@ -178,12 +181,18 @@ pub struct MetricsConfig {
 
 /// Main telemetry configuration.
 #[derive(Debug, Clone, Builder)]
+#[non_exhaustive]
 pub struct TelemetryConfig {
     /// Service name. Setting it enables the Datadog integration.
     pub service_name: Option<String>,
 
     /// Override the default log format.
     pub log_format: Option<LogFormat>,
+
+    /// Log filter in [`EnvFilter`](tracing_subscriber::EnvFilter) syntax, for
+    /// example `info,my_service=debug`. When unset, `RUST_LOG` is used, and
+    /// `info` if that is unset too.
+    pub log_filter: Option<String>,
 
     /// Datadog Agent endpoint.
     /// Defaults to http://localhost:8126.
@@ -255,6 +264,7 @@ impl Default for TelemetryConfig {
         Self {
             service_name: None,
             log_format: None,
+            log_filter: None,
             datadog_endpoint: None,
             tracing_enabled: true,
             span_filter: default_span_filter(),
@@ -287,6 +297,13 @@ impl TelemetryConfig {
     /// Checks `RUST_LOG` and defaults to "info".
     pub fn log_level_from_env() -> String {
         std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned())
+    }
+
+    /// The log filter in effect: `log_filter`, else `RUST_LOG`, else `info`.
+    pub fn effective_log_filter(&self) -> String {
+        self.log_filter
+            .clone()
+            .unwrap_or_else(Self::log_level_from_env)
     }
 }
 
@@ -419,6 +436,7 @@ impl TelemetryConfig {
         Ok(Self {
             service_name,
             log_format,
+            log_filter: None,
             datadog_endpoint,
             tracing_enabled,
             span_filter: default_span_filter(),
@@ -750,6 +768,15 @@ mod tests {
             error.to_string(),
             "unsupported DD_TRACE_AGENT_URL: expected http://host[:port], got 'unix:///var/run/datadog/apm.socket'"
         );
+    }
+
+    #[test]
+    fn the_configured_log_filter_is_used_when_set() {
+        let config = TelemetryConfig::builder()
+            .log_filter("warn,my_service=debug".to_owned())
+            .build();
+
+        assert_eq!(config.effective_log_filter(), "warn,my_service=debug");
     }
 
     #[test]
