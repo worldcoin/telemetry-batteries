@@ -285,44 +285,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::sync::{Arc, Mutex};
-
     use tracing_subscriber::fmt;
-    use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::prelude::*;
 
     use super::DatadogFormat;
-
-    #[derive(Clone)]
-    struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl BufWriter {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(Vec::new())))
-        }
-
-        fn contents(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
-    impl io::Write for BufWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for BufWriter {
-        type Writer = BufWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
+    use crate::tracing::test_support::BufWriter;
 
     fn parse_log_line(raw: &str) -> serde_json::Value {
         let line = raw.trim();
@@ -428,12 +395,14 @@ mod tests {
         use opentelemetry_sdk::trace::{
             InMemorySpanExporter, SdkTracerProvider, SpanData,
         };
+        use tracing::level_filters::LevelFilter;
         use tracing::{Level, Subscriber};
         use tracing_subscriber::filter::Targets;
         use tracing_subscriber::prelude::*;
 
         use super::{BufWriter, parse_log_line};
         use crate::config::{LogFormat, TelemetryConfig};
+        use crate::tracing::filtered_registry;
         use crate::tracing::layers::datadog::filtered_layers;
         use crate::tracing::middleware::make_span_from_request;
 
@@ -450,6 +419,14 @@ mod tests {
                 log_filter: &str,
                 span_filter: Targets,
             ) -> (impl Subscriber + Send + Sync, Self) {
+                Self::subscriber_with_filter(log_filter, span_filter, None)
+            }
+
+            fn subscriber_with_filter(
+                log_filter: &str,
+                span_filter: Targets,
+                filter: Option<Targets>,
+            ) -> (impl Subscriber + Send + Sync, Self) {
                 let logs = BufWriter::new();
                 let spans = InMemorySpanExporter::default();
                 let provider = SdkTracerProvider::builder()
@@ -464,7 +441,7 @@ mod tests {
                 );
 
                 (
-                    tracing_subscriber::registry().with(layers),
+                    filtered_registry(filter).with(layers),
                     Self {
                         logs,
                         spans,
@@ -555,6 +532,28 @@ mod tests {
                 telemetry.exported_names(),
                 ["handler", "query", "transport"]
             );
+        }
+
+        #[test]
+        fn the_filter_silences_a_target_in_logs_and_spans() {
+            let filter = Targets::new()
+                .with_default(Level::TRACE)
+                .with_target("rpc_client", LevelFilter::OFF);
+            let export_everything = Targets::new().with_default(Level::TRACE);
+            let (subscriber, telemetry) = Telemetry::subscriber_with_filter(
+                "trace",
+                export_everything,
+                Some(filter),
+            );
+
+            tracing::subscriber::with_default(subscriber, || {
+                handle_request_through_a_verbose_dependency();
+                tracing::info!("handled");
+            });
+
+            assert_eq!(telemetry.exported_names(), ["handler", "query"]);
+            let log = parse_log_line(&telemetry.logs.contents());
+            assert_eq!(log["message"], "handled");
         }
 
         #[test]

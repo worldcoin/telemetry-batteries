@@ -97,6 +97,30 @@ let config = TelemetryConfig::builder()
 A span that is not exported is skipped in the trace: its children attach to the
 nearest exported ancestor.
 
+### Silencing Targets
+
+`filter` is applied before `RUST_LOG` and `span_filter`. What it rejects reaches
+neither logs nor exported spans, whatever the environment says. Use it for a
+dependency that logs sensitive values, such as URLs holding credentials:
+
+```rust
+use telemetry_batteries::TelemetryConfig;
+use telemetry_batteries::reexports::tracing_subscriber::filter::{
+    LevelFilter, Targets,
+};
+use tracing::Level;
+
+let config = TelemetryConfig::builder()
+    .filter(
+        Targets::new()
+            .with_default(Level::TRACE)
+            .with_target("some_http_client", LevelFilter::OFF),
+    )
+    .build();
+```
+
+`Targets::new()` enables nothing, so start from `with_default`.
+
 ### Metrics Configuration
 
 Metrics are configured independently:
